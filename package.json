@@ -56,7 +56,7 @@
     "better-sqlite3": "12.9.0",
     "helia": "7.1.16",
     "localforage": "1.10.0",
-    "multiformats": "14.0.5",
+    "multiformats": "14.0.7",
     "p-limit": "7.3.3",
     "viem": "2.57.4",
     "zod": "4.6.7"
@@ -74,7 +74,7 @@
     "@libp2p/identify": "4.1.18",
     "@libp2p/tcp": "11.0.32",
     "@multiformats/multiaddr": "13.0.3",
-    "@pkcprotocol/pkc-js": "0.0.138",
+    "@pkcprotocol/pkc-js": "0.0.167",
     "@release-it/conventional-changelog": "12.0.0",
     "@types/better-sqlite3": "7.6.13",
     "@vitest/coverage-v8": "5.0.3",
