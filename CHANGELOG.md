@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.15](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.14...v0.7.15) (2026-11-30)
+
+### Dependencies
+
+* **deps:** bump pkc-js to 0.0.167, multiformats to 14.0.7 ([d2e7825](https://github.com/bitsocialnet/pubsub-voting/commit/d2e78254021c1a53c95d005297f8b87b98a3cee3))
+
 ## [0.7.14](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.13...v0.7.14) (2026-11-19)
 
 ### Bug Fixes
