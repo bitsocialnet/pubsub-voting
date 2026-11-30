@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.16](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.15...v0.7.16) (2026-11-30)
+
+### Features
+
+* hand name resolvers a logger, add PubsubVoterOptions.logger ([e3dbe43](https://github.com/bitsocialnet/pubsub-voting/commit/e3dbe43e5501df3baf9f551f27ec3d3506c5c292)), closes [#73](https://github.com/bitsocialnet/pubsub-voting/issues/73)
+
 ## [0.7.15](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.14...v0.7.15) (2026-11-30)
 
 ### Dependencies
