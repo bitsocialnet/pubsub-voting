@@ -6,7 +6,7 @@ import type { RuleCache } from "../rules/cache.js";
 import { dedupeLeaves, evaluateGate, gateBlame, gatePenalize, gateReason, resolveGate } from "../rules/gate.js";
 import { verifyBundleSignature } from "./signature.js";
 import { checkBundleConstraints } from "./constraints.js";
-import { resolveNameThroughCache, type NameResolutionCache } from "./name-resolution-cache.js";
+import { makeNameResolverLogs, resolveNameThroughCache, type NameResolutionCache, type NameResolverLogs } from "./name-resolution-cache.js";
 import type { BundleVerifier, BundleVerdict } from "./types.js";
 
 /**
@@ -73,10 +73,16 @@ export interface BundleVerifierDeps {
      * resolves live (prior behaviour; unit tests).
      */
     nameResolutionCache?: NameResolutionCache;
+    /**
+     * The per-resolver loggers handed to `resolve` (see `makeNameResolverLogs`). The voter
+     * injects the ones under its own logger; omitted ⇒ a private root (unit tests).
+     */
+    nameResolverLogs?: NameResolverLogs;
 }
 
 export function makeBundleVerifier(deps: BundleVerifierDeps): BundleVerifier {
     const { criteria, criteriaCid, chainId, registry, chain, bucketMath, nameResolvers, nameResolutionCache } = deps;
+    const nameResolverLogs = deps.nameResolverLogs ?? makeNameResolverLogs();
 
     // Resolve every gate leaf — rule, options, memo — once: they are fixed by the criteria, so
     // none of it is recomputed per bundle. Same for which leaves ask the same question.
@@ -194,7 +200,7 @@ export function makeBundleVerifier(deps: BundleVerifierDeps): BundleVerifier {
                 if (!name) continue;
                 const resolver = nameResolvers.find((r) => r.canResolve({ name }));
                 if (!resolver) return { valid: false, disposition: "ignore", reason: `no resolver handles community name "${name}"` };
-                const record = await resolveNameThroughCache({ resolver, name, cache: nameResolutionCache });
+                const record = await resolveNameThroughCache({ resolver, name, cache: nameResolutionCache, log: nameResolverLogs(resolver) });
                 if (!record) return { valid: false, disposition: "ignore", reason: `community name "${name}" does not resolve` };
                 if (record.publicKey !== v.community.publicKey) {
                     return {

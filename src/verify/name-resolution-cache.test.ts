@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { makeNameResolutionCache, resolveNameThroughCache, NAME_RESOLUTION_MAX_AGE_SECONDS } from "./name-resolution-cache.js";
 import { makeMemoryLruStorage } from "../storage/memory.js";
+import { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import type { NameResolver } from "../chain/types.js";
 
 const IDENTITY = { name: "memes.bso", resolverKey: "bso-viem", provider: "viem" };
@@ -21,6 +22,9 @@ function countingResolver(records: Record<string, string | undefined>) {
     };
     return { resolver, calls: () => calls };
 }
+
+/** Any logger satisfies the resolver API; these tests assert on resolution, not on log output. */
+const LOG = createLogger().child({ namespace: "pubsub-voting:name-resolver:bso-viem" });
 
 afterEach(() => vi.useRealTimers());
 
@@ -60,8 +64,8 @@ describe("resolveNameThroughCache", () => {
     it("resolves live once, then serves the cache within the max-age", async () => {
         const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
         const { resolver, calls } = countingResolver({ "memes.bso": KEY });
-        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache })).toEqual({ publicKey: KEY });
-        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache })).toEqual({ publicKey: KEY });
+        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG })).toEqual({ publicKey: KEY });
+        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG })).toEqual({ publicKey: KEY });
         expect(calls()).toBe(1);
     });
 
@@ -70,10 +74,10 @@ describe("resolveNameThroughCache", () => {
         const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
         const records: Record<string, string> = { "memes.bso": KEY };
         const { resolver, calls } = countingResolver(records);
-        await resolveNameThroughCache({ resolver, name: "memes.bso", cache });
+        await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG });
         records["memes.bso"] = "0x" + "cd".repeat(32); // the name re-points
         vi.advanceTimersByTime((NAME_RESOLUTION_MAX_AGE_SECONDS + 1) * 1000);
-        const record = await resolveNameThroughCache({ resolver, name: "memes.bso", cache });
+        const record = await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG });
         expect(record?.publicKey).toBe("0x" + "cd".repeat(32));
         expect(calls()).toBe(2);
     });
@@ -81,15 +85,38 @@ describe("resolveNameThroughCache", () => {
     it("never caches a failed resolution (the caller retries live)", async () => {
         const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
         const { resolver, calls } = countingResolver({ "ghost.bso": undefined });
-        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache })).toBeUndefined();
-        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache })).toBeUndefined();
+        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache, log: LOG })).toBeUndefined();
+        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache, log: LOG })).toBeUndefined();
         expect(calls()).toBe(2);
     });
 
     it("resolves live every time with no cache (prior behaviour)", async () => {
         const { resolver, calls } = countingResolver({ "memes.bso": KEY });
-        await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined });
-        await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined });
+        await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log: LOG });
+        await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log: LOG });
         expect(calls()).toBe(2);
+    });
+
+    // Issue #73: @bitsocial/bso-resolver >= 0.1.0 (and pkc-js's `NameResolverInterface`) REQUIRE
+    // a `log` on `resolve` and throw a TypeError without one, so a library that passes none
+    // fails every name it resolves. This fake reproduces that contract exactly.
+    it("hands the resolver a logger (a resolver that requires `log` resolves)", async () => {
+        const seen: Logger[] = [];
+        const resolver: NameResolver = {
+            key: "bso-viem",
+            provider: "viem",
+            canResolve: ({ name }) => name.endsWith(".bso"),
+            resolve: async ({ log }) => {
+                const given: unknown = log;
+                if (!given || (typeof given !== "object" && typeof given !== "function")) {
+                    throw new TypeError('resolve(): "log" is required');
+                }
+                seen.push(log);
+                return { publicKey: KEY };
+            }
+        };
+        const log = createLogger().child({ namespace: "pubsub-voting:name-resolver:bso-viem" });
+        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log })).toEqual({ publicKey: KEY });
+        expect(seen).toEqual([log]);
     });
 });

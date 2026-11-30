@@ -29,7 +29,8 @@ import {
     type HeliaInstance,
     type ChainClientFactory,
     type VoteSigner,
-    type NameResolver
+    type NameResolver,
+    type Logger
 } from "@bitsocial/pubsub-voting";
 
 // 5chan's authoring manifest is JSONC (commented for human readers) and is NOT a protocol
@@ -62,6 +63,7 @@ declare function pkcHelia(): HeliaInstance; // pkc.clients.libp2pJsClients[key].
 declare function viemChains(): ChainClientFactory;
 declare const signer: VoteSigner | undefined; // undefined until the user connects a wallet
 declare const bsoResolver: NameResolver; // e.g. new BsoResolver({ key: "bso-viem", provider: "viem" })
+declare const pkcLogger: Logger; // pkc.logger — optional; the voter creates its own root without it
 
 // One voter for the whole app: the seams are injected once, and every contest shares them.
 // Identity is NOT one of them — a signer belongs to each ballot below. There is no
@@ -69,7 +71,10 @@ declare const bsoResolver: NameResolver; // e.g. new BsoResolver({ key: "bso-vie
 const voter = new PubsubVoter({
     helia: pkcHelia(),
     chains: viemChains(),
-    nameResolvers: [bsoResolver]
+    nameResolvers: [bsoResolver],
+    // The resolvers report to a child of this logger (`pubsub-voting:name-resolver:<key>`), so
+    // their lines land in the same buffer as pkc-js's own.
+    logger: { instance: pkcLogger }
 });
 
 // Render the homepage: the winning community for each slot. A full 5chan host participates

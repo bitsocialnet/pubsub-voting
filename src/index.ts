@@ -58,6 +58,9 @@ export * from "./client/voter.js";
 // signer, plus the signer interface itself.
 export * from "./signer/eip712.js";
 export type { VoteSigner } from "./signer/types.js";
+// The logger type of `PubsubVoterOptions.logger` / `PubsubVoter.logger` / `NameResolver`'s `log`,
+// re-exported so a host can name it without depending on `@pkcprotocol/pkc-logger` directly.
+export type { Logger } from "@pkcprotocol/pkc-logger";
 
 // The engine's type seams (types only): the interfaces the implemented rules, chain reads,
 // verify pipeline, CRDT, transport, and tally are written against.

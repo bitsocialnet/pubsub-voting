@@ -1,4 +1,5 @@
 import { sha256, stringToHex } from "viem";
+import { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import type { NameResolver } from "../chain/types.js";
 import type { LruStorage } from "../storage/types.js";
 
@@ -87,6 +88,33 @@ export function makeNameResolutionCache(store: LruStorage): NameResolutionCache 
     };
 }
 
+/** Hands out the logger a resolver's calls report to — one stable child per resolver `key`. */
+export type NameResolverLogs = (resolver: NameResolver) => Logger;
+
+/** The namespace every line of this library sits under (mirrors pkc-js's `pkc-js:…`). */
+export const LOG_NAMESPACE = "pubsub-voting";
+
+/**
+ * Build the per-resolver loggers under `log` (the voter's `pubsub-voting` logger): each resolver
+ * gets the child `name-resolver:<key>`, the same scheme pkc-js uses, so a host filtering on
+ * `name-resolver:bso-viem` sees both libraries' registry traffic. Children are created once
+ * per key and reused. With no `log` (unit tests, a verifier built outside a voter) the loggers
+ * hang off a private root — a resolver is ALWAYS handed a logger, because
+ * `@bitsocial/bso-resolver` >= 0.1.0 throws without one (issue #73).
+ */
+export function makeNameResolverLogs(log?: Logger): NameResolverLogs {
+    const parent = log ?? createLogger().child({ namespace: LOG_NAMESPACE });
+    const children = new Map<string, Logger>();
+    return (resolver) => {
+        let child = children.get(resolver.key);
+        if (!child) {
+            child = parent.child({ namespace: `name-resolver:${resolver.key}` });
+            children.set(resolver.key, child);
+        }
+        return child;
+    };
+}
+
 /**
  * The verify pipeline's single resolution path (inline forward-gate AND background verifier):
  * serve from the cache within {@link NAME_RESOLUTION_MAX_AGE_SECONDS}, otherwise resolve live
@@ -96,12 +124,14 @@ export async function resolveNameThroughCache(opts: {
     resolver: NameResolver;
     name: string;
     cache: NameResolutionCache | undefined;
+    /** The resolver's logger (see {@link makeNameResolverLogs}); required by the resolver API. */
+    log: Logger;
 }): Promise<{ publicKey: string } | undefined> {
-    const { resolver, name, cache } = opts;
+    const { resolver, name, cache, log } = opts;
     const identity = { name, resolverKey: resolver.key, provider: resolver.provider };
     const cached = await cache?.get({ ...identity, maxAgeSeconds: NAME_RESOLUTION_MAX_AGE_SECONDS });
     if (cached) return { publicKey: cached.publicKey };
-    const record = await resolver.resolve({ name });
+    const record = await resolver.resolve({ name, log });
     if (record && cache) await cache.set({ ...identity, publicKey: record.publicKey });
     return record;
 }

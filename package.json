@@ -53,6 +53,7 @@
   "dependencies": {
     "@ipld/dag-cbor": "10.0.2",
     "@libp2p/interface": "3.4.0",
+    "@pkcprotocol/pkc-logger": "0.3.1",
     "better-sqlite3": "12.9.0",
     "helia": "7.1.16",
     "localforage": "1.10.0",
@@ -62,6 +63,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@bitsocial/bso-resolver": "0.2.0",
     "@chainsafe/libp2p-noise": "17.0.0",
     "@chainsafe/libp2p-yamux": "8.0.1",
     "@commitlint/cli": "21.2.3",

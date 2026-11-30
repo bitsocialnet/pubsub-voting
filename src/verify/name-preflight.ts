@@ -1,6 +1,6 @@
 import type { Vote } from "../schema/votes.js";
 import type { NameResolver } from "../chain/types.js";
-import { resolveNameThroughCache, type NameResolutionCache } from "./name-resolution-cache.js";
+import { makeNameResolverLogs, resolveNameThroughCache, type NameResolutionCache, type NameResolverLogs } from "./name-resolution-cache.js";
 
 /**
  * Publish-time community-name preflight — the publisher-side twin of the verify pipeline's
@@ -63,8 +63,14 @@ export async function preflightCommunityNames(opts: {
     votes: readonly Vote[];
     nameResolvers: NameResolver[];
     cache: NameResolutionCache | undefined;
+    /**
+     * The per-resolver loggers handed to `resolve` (see `makeNameResolverLogs`). The voter
+     * injects the ones under its own logger; omitted ⇒ a private root (unit tests).
+     */
+    nameResolverLogs?: NameResolverLogs;
 }): Promise<NamePreflightResult> {
     const { votes, nameResolvers, cache } = opts;
+    const nameResolverLogs = opts.nameResolverLogs ?? makeNameResolverLogs();
     let settled = true;
     for (const v of votes) {
         const name = v.community.name;
@@ -80,7 +86,7 @@ export async function preflightCommunityNames(opts: {
         }
         let record: { publicKey: string } | undefined;
         try {
-            record = await resolveNameThroughCache({ resolver, name, cache });
+            record = await resolveNameThroughCache({ resolver, name, cache, log: nameResolverLogs(resolver) });
         } catch {
             settled = false; // transient registry outage — never blocks a publish
             continue;
