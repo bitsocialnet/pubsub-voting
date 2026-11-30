@@ -1,4 +1,5 @@
 import pLimit from "p-limit";
+import { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import { CriteriaSchema, type Criteria, type RuleRef } from "../schema/criteria.js";
 import { VotesBundleSchema, type Vote, type VotesBundle } from "../schema/votes.js";
 import type { ChainClient, ChainClientFactory, NameResolver } from "../chain/types.js";
@@ -45,7 +46,13 @@ import { makePersistentRuleCache } from "../rules/cache.js";
 import { gateBlame, gateLeaves, gateReason, gateScore, type GateResult } from "../rules/gate.js";
 import { makeBundleVerifier } from "../verify/bundle.js";
 import { makeVerdictCache } from "../verify/cache.js";
-import { makeNameResolutionCache, type NameResolutionCache } from "../verify/name-resolution-cache.js";
+import {
+    LOG_NAMESPACE,
+    makeNameResolutionCache,
+    makeNameResolverLogs,
+    type NameResolutionCache,
+    type NameResolverLogs
+} from "../verify/name-resolution-cache.js";
 import { makeStorage } from "../storage/node.js";
 import type { LruStorage, SnapshotStorage } from "../storage/types.js";
 import { makeAnnouncer } from "../transport/announce/node.js";
@@ -485,8 +492,26 @@ export interface PubsubVoterOptions {
      * drops bundles whose name does not resolve to the claimed `publicKey`. Omit only
      * if no contest's votes carry names — with no resolver for a carried name's TLD,
      * the claim cannot be verified and the bundle is dropped (never counted unchecked).
+     * `BsoResolver` >= 0.2.0 handles `.bso` only (the BSIP-13 registry; ENS is gone).
      */
     nameResolvers?: NameResolver[];
+    /**
+     * Where the voter logs, the same shape as pkc-js's `logger` option. Pass `instance` to log
+     * into a logger the host already owns — `logger: { instance: pkc.logger }` puts the voter's
+     * lines in the same buffer as pkc-js's. Omitted ⇒ the voter creates its own root with
+     * `createLogger({ buffer })`. Either way the root is readable as {@link PubsubVoter.logger},
+     * and every line sits under the `pubsub-voting` namespace.
+     *
+     * Today the library logs nothing of its own: the logger exists to be handed to the
+     * injected `nameResolvers`, whose API requires one (each gets the child
+     * `pubsub-voting:name-resolver:<key>`).
+     */
+    logger?: {
+        /** An existing `@pkcprotocol/pkc-logger` logger to log into. */
+        instance?: Logger;
+        /** Buffer bound for the root the voter creates; ignored when `instance` is given. */
+        buffer?: { maxBytes: number };
+    };
     /**
      * Delegated Routing V1 router base URLs to ANNOUNCE provider records to (one unsigned
      * `PUT /routing/v1/providers` per router, `Keys` batched across all joined contests:
@@ -529,6 +554,8 @@ interface ResolvedDeps {
     registry: RuleRegistry;
     /** Community-name resolvers for verifying `community.name` claims at tally time. */
     nameResolvers: NameResolver[];
+    /** The per-resolver loggers handed to every `resolve` call (verify/name-resolution-cache.ts). */
+    nameResolverLogs: NameResolverLogs;
     /**
      * Engine → voter notifications, fired exactly once per real topic join / leave transition.
      * They drive the voter's lazy fetch-responder lifecycle: the responder is registered while
@@ -1317,6 +1344,7 @@ class ContestEngine {
             chain: this.#ruleChain,
             bucketMath: this.#bucketMath,
             nameResolvers: deps.nameResolvers,
+            nameResolverLogs: deps.nameResolverLogs,
             ruleCaches: gateCaches,
             nameResolutionCache: deps.nameResolutionCache,
             readHead: ({ chain }) => this.#readHead({ chain })
@@ -1332,6 +1360,7 @@ class ContestEngine {
             chain: this.#ruleChain,
             bucketMath: this.#bucketMath,
             nameResolvers: deps.nameResolvers,
+            nameResolverLogs: deps.nameResolverLogs,
             ruleCaches: gateCaches,
             nameResolutionCache: deps.nameResolutionCache,
             readHead: ({ chain }) => this.#readHead({ chain }),
@@ -2182,6 +2211,7 @@ class ContestEngine {
         const result = await preflightCommunityNames({
             votes,
             nameResolvers: this.#deps.nameResolvers,
+            nameResolverLogs: this.#deps.nameResolverLogs,
             cache: this.#deps.nameResolutionCache
         });
         if (!result.ok) {
@@ -3109,6 +3139,12 @@ export class PubsubVoter implements VoteClient {
      * exactly the contests it participates in, for exactly as long as it participates.
      */
     readonly #announcer: Announcer | undefined;
+    /**
+     * The root logger this voter logs into (mirrors `pkc.logger`): the host's own
+     * {@link PubsubVoterOptions.logger} `instance` when one was given, otherwise a root the voter
+     * created. Query it with `voter.logger.getLogs()`.
+     */
+    readonly logger: Logger;
 
     constructor(options: PubsubVoterOptions) {
         // Fail fast: the node must expose a gossipsub service, a blockstore, and a libp2p
@@ -3120,6 +3156,8 @@ export class PubsubVoter implements VoteClient {
         // this voter. sqlite under dataPath on Node, IndexedDB in the browser, in-memory for
         // `dataPath: false` — see src/storage/.
         this.#storage = makeStorage({ dataPath: options.dataPath });
+        const buffer = options.logger?.buffer;
+        this.logger = options.logger?.instance ?? createLogger(buffer ? { buffer } : {});
         this.#deps = {
             helia: options.helia,
             pubsub,
@@ -3132,6 +3170,7 @@ export class PubsubVoter implements VoteClient {
             chains: coalescingChainFactory(options.chains),
             registry: resolveRegistry(options.rules),
             nameResolvers: options.nameResolvers ?? [],
+            nameResolverLogs: makeNameResolverLogs(this.logger.child({ namespace: LOG_NAMESPACE })),
             onTopicJoined: this.#onTopicJoined,
             onTopicLeft: this.#onTopicLeft,
             onCheckpointChanged: () => this.#announcer?.notifyChange(),

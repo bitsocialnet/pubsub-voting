@@ -4,6 +4,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { base58btc } from "multiformats/bases/base58";
 import type { PeerId } from "@libp2p/interface";
+import PkcLogger, { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import { PubsubVoter, republishIntervalBuckets, makeHeadReader, type PublishingState } from "./voter.js";
 import { GATE_GRACE_MS, GATE_RETRY_MS } from "../verify/gate-grace.js";
 import {
@@ -563,6 +564,52 @@ describe("Contest read view + tally", () => {
             votes: NAMED_VOTE,
             signer: fakeSigner()
         })).publish()).rejects.toThrow(/no resolver handles/);
+    });
+
+    // Issue #73: the resolver API requires a `log`; the voter hands each resolver a child of its
+    // own logger, which is the host's `logger.instance` when one is given (mirrors pkc-js).
+    it("hands a resolver the child `pubsub-voting:name-resolver:<key>` of the host's logger instance", async () => {
+        const hostLogger = createLogger();
+        const seen: Logger[] = [];
+        const resolver: NameResolver = {
+            key: "bso-viem",
+            provider: "test",
+            canResolve: ({ name }) => name.endsWith(".bso"),
+            resolve: async ({ log }) => {
+                seen.push(log);
+                log("resolved for the test"); // lands in the host's buffer, not a private one
+                return { publicKey: VALID_KEY };
+            }
+        };
+        PkcLogger.enable("pubsub-voting:*");
+        try {
+            const voter = new PubsubVoter({
+                dataPath: false,
+                helia: fakeHelia(),
+                chains: stubChains(),
+                nameResolvers: [resolver],
+                logger: { instance: hostLogger }
+            });
+            expect(voter.logger).toBe(hostLogger);
+            await (await voter.createContestVote({ criteria: bizCriteria(), votes: NAMED_VOTE, signer: fakeSigner() })).publish();
+
+            expect(seen.length).toBeGreaterThan(0);
+            expect(new Set(seen.map((log) => log.namespace))).toEqual(new Set(["pubsub-voting:name-resolver:bso-viem"]));
+            const { entries } = hostLogger.getLogs({ regex: { source: "resolved for the test" } });
+            expect(entries[0]?.namespace).toBe("pubsub-voting:name-resolver:bso-viem");
+            await voter.destroy();
+        } finally {
+            PkcLogger.disable();
+        }
+    });
+
+    it("creates its own root logger when the host passes none, readable as voter.logger", async () => {
+        const a = new PubsubVoter({ dataPath: false, helia: fakeHelia(), chains: stubChains() });
+        const b = new PubsubVoter({ dataPath: false, helia: fakeHelia(), chains: stubChains(), logger: { buffer: { maxBytes: 1024 } } });
+        expect(a.logger).not.toBe(b.logger); // one root per voter, never a shared global
+        expect(a.logger.getLogs().entries).toEqual([]);
+        await a.destroy();
+        await b.destroy();
     });
 
     it("records a preflight-resolved name as settled: no pending nameResolved flash on the own row", async () => {

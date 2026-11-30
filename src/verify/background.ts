@@ -6,7 +6,7 @@ import type { ChainClient, BucketMath, NameResolver } from "../chain/types.js";
 import type { RuleCache } from "../rules/cache.js";
 import { GATE_GRACE_MS, GATE_RETRY_MS } from "./gate-grace.js";
 import { dedupeLeaves, evaluateGate, gateBlame, gatePenalize, gateReason, resolveGate, type GateResult } from "../rules/gate.js";
-import { resolveNameThroughCache, type NameResolutionCache } from "./name-resolution-cache.js";
+import { makeNameResolverLogs, resolveNameThroughCache, type NameResolutionCache, type NameResolverLogs } from "./name-resolution-cache.js";
 import type { VerdictCache } from "./cache.js";
 import type { VerifyFail } from "./types.js";
 
@@ -86,6 +86,11 @@ export interface BackgroundVerifierDeps {
     readHead?: (args: { chain: ChainClient }) => Promise<{ block: number }>;
     /** Shared persistent name-resolution cache (pkc-js rule, 1h max-age); omitted ⇒ resolve live. */
     nameResolutionCache?: NameResolutionCache;
+    /**
+     * The per-resolver loggers handed to `resolve` (see `makeNameResolverLogs`). The voter
+     * injects the ones under its own logger; omitted ⇒ a private root (unit tests).
+     */
+    nameResolverLogs?: NameResolverLogs;
     /** The gate's per-CID verdict cache — a settled bundle's terminal verdict is stored here. */
     cache: VerdictCache;
     /** The bundle's gate read confirmed `> 0n` (flip `chainVerified`, kick the tally). */
@@ -184,6 +189,7 @@ interface QueueItem extends PendingBundle {
 
 export function makeBackgroundVerifier(deps: BackgroundVerifierDeps): BackgroundChainVerifier {
     const { criteria, registry, chain, bucketMath, nameResolvers, nameResolutionCache, cache, limit } = deps;
+    const nameResolverLogs = deps.nameResolverLogs ?? makeNameResolverLogs();
     const retryBaseMs = deps.retryBaseMs ?? RETRY_BASE_MS;
     const retryCapMs = deps.retryCapMs ?? RETRY_CAP_MS;
     const gateGraceMs = deps.gateGraceMs ?? GATE_GRACE_MS;
@@ -412,7 +418,7 @@ export function makeBackgroundVerifier(deps: BackgroundVerifierDeps): Background
             }
             let resolution = resolutions.get(name);
             if (!resolution) {
-                resolution = limit(() => resolveNameThroughCache({ resolver, name, cache: nameResolutionCache }));
+                resolution = limit(() => resolveNameThroughCache({ resolver, name, cache: nameResolutionCache, log: nameResolverLogs(resolver) }));
                 resolutions.set(name, resolution);
             }
             const record = await resolution;

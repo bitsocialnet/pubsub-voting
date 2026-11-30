@@ -14,6 +14,7 @@ The **v1 gate is a single leaf over `erc5192-min-balance`** (`src/rules/erc5192-
 - **MUST** keep this library out of pkc-js's protocol concerns. It consumes pkc-js, it does not modify it. Anything chain-related (balance reads, wallet binding, chainTicker-to-RPC) lives here, never upstream.
 - **MUST NOT** start a libp2p node. Accept an injected handle from the host (today `pkc.clients.libp2pJsClients[key].heliaNode`, the semver-covered accessor since pkc-js `0.0.72`).
 - **MUST NOT** use `any` or cast to `any` without asking. This repo stays fully typed.
+- **MUST** hand every `NameResolver.resolve` call a `log` — through `resolveNameThroughCache` (`src/verify/name-resolution-cache.ts`), the one place a name is resolved. `@bitsocial/bso-resolver` >= 0.1.0 throws without it (issue #73), and because the seam is declared structurally nothing but `src/verify/bso-resolver-contract.test.ts` (the REAL `BsoResolver` against a loopback registry stub) notices drift. The logger is per voter (`PubsubVoterOptions.logger`, same shape as pkc-js's; exposed as `voter.logger`), threaded through the verify deps as `nameResolverLogs` — never a module-level logger, which could not honour a host's `logger.instance`. The library itself logs nothing yet.
 
 ## Before committing
 
@@ -28,7 +29,7 @@ The **v1 gate is a single leaf over `erc5192-min-balance`** (`src/rules/erc5192-
 ## Dependencies
 
 - Pin **exact** versions (no `^`, no `~`, no `*` in dependency ranges).
-- Match pkc-js's exact versions for anything that touches Merkle-DAG bytes or the shared node (`zod`, `multiformats`, `cborg`, `@ipld/dag-cbor`, `uint8arrays`, `@noble/curves`, `helia`, `@helia/*`, `@libp2p/*`) so DAG nodes interop with the host's Helia 7 node.
+- Match pkc-js's exact versions for anything that touches Merkle-DAG bytes or the shared node (`zod`, `multiformats`, `cborg`, `@ipld/dag-cbor`, `uint8arrays`, `@noble/curves`, `helia`, `@helia/*`, `@libp2p/*`) so DAG nodes interop with the host's Helia 7 node. `@pkcprotocol/pkc-logger` follows the same rule for a different reason: its `Logger` type appears on the injected `NameResolver` seam and on `PubsubVoterOptions.logger`, so it must be the version pkc-js itself depends on or a host's `pkc.logger` / resolver stops being assignable.
 
 ## Schema rules
 

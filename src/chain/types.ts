@@ -1,4 +1,5 @@
 import type { PublicClient } from "viem";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 
 /**
  * Chain access.
@@ -48,8 +49,9 @@ export type ChainClientFactory = (args: { chainId: number }) => ChainClient | un
  * A community-name resolver the host injects (`PubsubVoterOptions.nameResolvers`). The
  * shape is structurally identical to pkc-js's `NameResolverInterface`, so a host passes
  * the very same instances it already gives pkc-js (e.g. `@bitsocial/bso-resolver`'s
- * `BsoResolver`, which resolves `name.bso` through the `bitsocial` text record) —
- * declared here rather than imported so this library depends on no resolver package.
+ * `BsoResolver`, which resolves `name.bso` from the BSIP-13 registry on Ethereum mainnet)
+ * — declared here rather than imported so this library depends on no resolver package.
+ * `src/verify/bso-resolver-contract.test.ts` pins the real `BsoResolver` against it.
  *
  * The tally uses it to verify a vote's `community.name` claim: resolve the name and drop
  * the bundle when it does not resolve or resolves to a different `publicKey` than the
@@ -60,6 +62,11 @@ export type ChainClientFactory = (args: { chainId: number }) => ChainClient | un
  * pinning also needs a canonical per-bucket block *on the registry's chain* — that
  * multi-chain block-selection half is still open. See DESIGN.md "Open questions",
  * "Pinned-block name resolution".
+ *
+ * `log` is REQUIRED on both calls, as in pkc-js: `@bitsocial/bso-resolver` >= 0.1.0 throws
+ * a `TypeError` without one. The library always passes a child of the voter's logger
+ * (`PubsubVoterOptions.logger`) namespaced `pubsub-voting:name-resolver:<key>`. A resolver
+ * that does not log simply ignores the field.
  */
 export interface NameResolver {
     /** Identifies this resolver instance (e.g. "bso-viem"). */
@@ -70,16 +77,22 @@ export interface NameResolver {
     resolve: (opts: {
         name: string;
         /**
-         * Pin the text-record read to a canonical historical block; resolves at head
+         * Pin the registry read to a canonical historical block; resolves at head
          * when omitted. v1 leaves it unset (head) until per-bucket block selection on
          * the registry's chain lands — see the interface note above.
          */
         blockNumber?: bigint;
         abortSignal?: AbortSignal;
+        /** The logger this resolution reports to (see the interface note above). */
+        log: Logger;
     }) => Promise<{ publicKey: string; [key: string]: string } | undefined>;
     /** True when this resolver handles the name's TLD (e.g. ends with ".bso"). */
     canResolve: (opts: { name: string }) => boolean;
-    destroy?: () => Promise<void>;
+    /**
+     * Tear the resolver down. The HOST owns its resolvers and calls this itself — the
+     * library never does (the same instances usually serve the host's pkc-js too).
+     */
+    destroy?: (opts: { log: Logger }) => Promise<void>;
 }
 
 /**
