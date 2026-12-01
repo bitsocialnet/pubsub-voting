@@ -227,14 +227,14 @@ import { AllNameResolversFailedError } from "@bitsocial/pubsub-voting";
 contest.on("error", (error) => {
   if (error instanceof AllNameResolversFailedError) {
     console.warn(error.message); // All 6 name resolvers failed for community name "memes.bso"; …
-    for (const [provider, { resolverKey, index, error: cause }] of Object.entries(error.details.resolverErrors)) {
-      console.debug(provider, resolverKey, index, cause); // provider = the RPC origin, e.g. "https://eth.drpc.org"
+    for (const [resolverKey, { provider, index, error: cause }] of Object.entries(error.details.resolverErrors)) {
+      console.debug(resolverKey, provider, index, cause); // keyed by resolver.key; provider = the RPC origin, e.g. "https://eth.drpc.org"
     }
   }
 });
 ```
 
-The key is the resolver's `provider` reduced to scheme + host, so an API key in an RPC URL's path or query is never exposed there; resolvers sharing an origin are keyed `<origin>#<index>`, and `index` is always the resolver's position in your `nameResolvers` array. `resolverKey` is the resolver's `key` exactly as you set it, unredacted. The wrapped `error` is the resolver's own, untouched — it may itself name the URL it called. One resolver failing while another answers is never an error event.
+The map is keyed by each resolver's `key`, exactly as you set it (unredacted — a key such as `bso-<provider URL>` carries that URL); two resolvers sharing a key are keyed `<key>#<index>` so neither is lost. In each entry `provider` is the resolver's provider reduced to scheme + host, so an API key in an RPC URL's path or query is not exposed there, `index` is the resolver's position in your `nameResolvers` array, and `error` is the resolver's own error, untouched — it may itself name the URL it called. One resolver failing while another answers is never an error event.
 
 The positive verdicts are states too, so a client never has to infer "it counted" from the absence of an error:
 

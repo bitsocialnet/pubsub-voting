@@ -130,11 +130,11 @@ describe("resolveNameThroughCache", () => {
     });
 });
 
-/** One resolver per RPC URL, as a host configures them: same `key`, distinct `provider`. */
+/** One resolver per RPC URL, keyed `bso-<url>` as bitsocial-cli's `createBsoResolvers` builds them. */
 function providerResolver(provider: string, answer: () => string | undefined | Error) {
     let calls = 0;
     const resolver: NameResolver = {
-        key: "bso-viem",
+        key: `bso-${provider}`,
         provider,
         canResolve: ({ name }) => name.endsWith(".bso"),
         resolve: async () => {
@@ -158,8 +158,8 @@ describe("resolveNameThroughCache over several resolvers", () => {
         const resolvers = [down.resolver, up.resolver];
         expect(await resolveNameThroughCache({ resolvers, name: "memes.bso", cache, logs: LOGS })).toEqual({ publicKey: KEY });
         expect([down.calls(), up.calls()]).toEqual([1, 1]);
-        expect(await cache.get({ name: "memes.bso", resolverKey: "bso-viem", provider: "https://b.example" })).toBeDefined();
-        expect(await cache.get({ name: "memes.bso", resolverKey: "bso-viem", provider: "https://a.example" })).toBeUndefined();
+        expect(await cache.get({ name: "memes.bso", resolverKey: "bso-https://b.example", provider: "https://b.example" })).toBeDefined();
+        expect(await cache.get({ name: "memes.bso", resolverKey: "bso-https://a.example", provider: "https://a.example" })).toBeUndefined();
     });
 
     it("serves a fresh cached answer from ANY resolver before touching the network", async () => {
@@ -203,7 +203,7 @@ describe("resolveNameThroughCache over several resolvers", () => {
         });
     });
 
-    it("throws ONE short AllNameResolversFailedError carrying every resolver's original error, keyed by provider", async () => {
+    it("throws ONE short AllNameResolversFailedError carrying every resolver's original error, keyed by resolver key", async () => {
         const dump = "RPC Request failed.\n" + "x".repeat(4000); // viem's request dump
         const errA = new Error(dump);
         const errB = new Error("fetch failed", { cause: new Error("ECONNRESET") });
@@ -220,42 +220,38 @@ describe("resolveNameThroughCache over several resolvers", () => {
         expect(error.message).toContain('All 2 name resolvers failed for community name "memes.bso"');
         expect(error.message.length).toBeLessThan(200); // never the providers' dumps
         expect(error.details.name).toBe("memes.bso");
-        expect(Object.keys(error.details.resolverErrors)).toEqual(["https://a.example", "https://b.example"]);
+        expect(Object.keys(error.details.resolverErrors)).toEqual(["bso-https://a.example", "bso-https://b.example"]);
         // The ORIGINAL thrown objects — full message, stack and cause chain intact.
-        expect(error.details.resolverErrors["https://a.example"]).toEqual({ resolverKey: "bso-viem", index: 0, error: errA });
-        expect(error.details.resolverErrors["https://b.example"]?.error).toBe(errB);
+        expect(error.details.resolverErrors["bso-https://a.example"]).toEqual({ provider: "https://a.example", index: 0, error: errA });
+        expect(error.details.resolverErrors["bso-https://b.example"]?.error).toBe(errB);
     });
 
-    it("keys errors by provider origin: an API key in the provider URL's path or query is not in the map key or the log", async () => {
+    it("reports the resolver key as the host set it, and the provider reduced to its origin", async () => {
         const log = createLogger().child({ namespace: "pubsub-voting:name-resolver:keyed" });
         const trace = vi.spyOn(log, "trace");
-        const a = providerResolver("https://mainnet.infura.example/v3/SECRET-A", () => new Error("rate limit"));
-        const b = providerResolver("https://user:SECRET-B@rpc.example:8545/?apikey=SECRET-C", () => new Error("rate limit"));
-        const failure: unknown = await resolveNameThroughCache({
-            resolvers: [a.resolver, b.resolver],
-            name: "memes.bso",
-            cache: undefined,
-            logs: () => log
-        }).catch((e: unknown) => e);
+        const base = providerResolver("https://user:SECRET-B@rpc.example:8545/v3/SECRET-A?apikey=SECRET-C", () => new Error("rate limit"));
+        const resolver: NameResolver = { ...base.resolver, key: "bso-infura" };
+        const failure: unknown = await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache: undefined, logs: () => log }).catch(
+            (e: unknown) => e
+        );
         const error = failure as AllNameResolversFailedError;
-        expect(Object.keys(error.details.resolverErrors)).toEqual(["https://mainnet.infura.example", "https://rpc.example:8545"]);
+        expect(error.details.resolverErrors["bso-infura"]?.provider).toBe("https://rpc.example:8545");
         expect(JSON.stringify(trace.mock.calls.map(([line]) => line))).not.toContain("SECRET");
         expect(providerLabel("viem")).toBe("viem"); // a provider that is not a URL is its own label
     });
 
-    it("tells apart resolvers sharing an origin by their position in the host's list, and counts every one", async () => {
+    it("keeps resolvers that share a key apart by their position in the host's list, and counts every one", async () => {
+        const dup = (provider: string): NameResolver => ({ ...providerResolver(provider, () => new Error("down")).resolver, key: "bso-viem" });
         const other = providerResolver("https://other.example", () => new Error("down"));
-        const k1 = providerResolver("https://rpc.example/v3/KEY-ONE", () => new Error("rate limit"));
-        const k2 = providerResolver("https://rpc.example/v3/KEY-TWO", () => new Error("rate limit"));
         const failure: unknown = await resolveNameThroughCache({
-            resolvers: [k1.resolver, other.resolver, k2.resolver],
+            resolvers: [dup("https://a.example"), other.resolver, dup("https://b.example")],
             name: "memes.bso",
             cache: undefined,
             logs: LOGS
         }).catch((e: unknown) => e);
         const error = failure as AllNameResolversFailedError;
-        expect(Object.keys(error.details.resolverErrors)).toEqual(["https://rpc.example#0", "https://other.example", "https://rpc.example#2"]);
-        expect(error.details.resolverErrors["https://rpc.example#2"]?.index).toBe(2);
+        expect(Object.keys(error.details.resolverErrors)).toEqual(["bso-viem#0", "bso-https://other.example", "bso-viem#2"]);
+        expect(error.details.resolverErrors["bso-viem#2"]).toMatchObject({ provider: "https://b.example", index: 2 });
         expect(error.message).toContain("All 3 name resolvers failed"); // none collapsed away
     });
 

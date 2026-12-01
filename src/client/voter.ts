@@ -498,7 +498,7 @@ export interface PubsubVoterOptions {
      * When all of them throw, the background verifier keeps the bundle pending and the
      * contest emits one `AllNameResolversFailedError` per retry round (a LIVE gossip vote
      * is `ignore`d by the forward-gate instead: nothing retained, no error) (`details.resolverErrors` holds what
-     * each one threw, keyed by its provider's origin — never the full RPC URL). Omit only
+     * each one threw, keyed by the resolver's `key`). Omit only
      * if no contest's votes carry names — with no resolver for a carried name's TLD,
      * the claim cannot be verified and the bundle is dropped (never counted unchecked).
      * `BsoResolver` >= 0.2.0 handles `.bso` only (the BSIP-13 registry; ENS is gone).

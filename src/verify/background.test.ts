@@ -322,7 +322,7 @@ describe("makeBackgroundVerifier", () => {
 
     it("reports ONE AllNameResolversFailedError per round when every resolver throws, and keeps the bundle pending", async () => {
         const down = (provider: string): NameResolver => ({
-            key: "bso-viem",
+            key: `bso-${provider}`,
             provider,
             canResolve: ({ name }) => name.endsWith(".bso"),
             resolve: async () => {
@@ -337,7 +337,7 @@ describe("makeBackgroundVerifier", () => {
 
         const first = h.errors[0];
         expect(first).toBeInstanceOf(AllNameResolversFailedError);
-        expect(Object.keys((first as AllNameResolversFailedError).details.resolverErrors)).toEqual(["https://a.example", "https://b.example"]);
+        expect(Object.keys((first as AllNameResolversFailedError).details.resolverErrors)).toEqual(["bso-https://a.example", "bso-https://b.example"]);
         expect(h.verifier.pendingCount()).toBe(1); // an outage is never a verdict
         expect(h.evicted).toEqual([]);
     });

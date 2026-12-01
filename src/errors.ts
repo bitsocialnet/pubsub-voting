@@ -275,19 +275,18 @@ export class AllNameResolversFailedError extends Error {
 /**
  * What each resolver threw, one entry per resolver, in the order they were tried.
  *
- * The KEY is the resolver's `provider` reduced to scheme + host (`https://eth.drpc.org`) —
- * never the full RPC URL, whose path or query commonly embeds an API key. When several
- * resolvers for the name share that origin each of them is keyed `<origin>#<index>` instead;
- * `index` — the resolver's position in the host's `nameResolvers` array — is on every entry
- * and always identifies the exact instance. `resolverKey` is the resolver's `key` exactly as
- * the host set it — unredacted, so a key that embeds the provider URL (`bso-<provider URL>`)
- * carries that URL here.
+ * The KEY is the resolver's `key`, exactly as the host set it — the resolver's unique id, and
+ * the same keying as pkc-js's `resolverErrors`. It is not redacted: a key that embeds the
+ * provider URL (`bso-<provider URL>`) carries that URL here. Should two resolvers for the name
+ * share a key, each is keyed `<key>#<index>` instead of one overwriting the other.
  *
- * `error` is the original thrown value, untouched: message, stack and `cause` chain. NOTE that
- * it is the resolver's own error and may itself name the full URL it called (viem's does);
- * only the key and this library's log line are redacted.
+ * - `provider` — the resolver's `provider` reduced to scheme + host (`https://eth.drpc.org`),
+ *   never the full RPC URL, whose path or query commonly embeds an API key.
+ * - `index` — the resolver's position in the host's `nameResolvers` array.
+ * - `error` — the original thrown value, untouched: message, stack and `cause` chain. It is
+ *   the resolver's own error and may itself name the full URL it called (viem's does).
  */
-export type ResolverErrors = Record<string, { resolverKey: string; index: number; error: unknown }>;
+export type ResolverErrors = Record<string, { provider: string; index: number; error: unknown }>;
 
 /**
  * Emitted (never thrown) on a contest's `error` event when this node's OWN persisted checkpoint

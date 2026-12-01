@@ -160,9 +160,9 @@ export function makeNameResolverHealth(): NameResolverHealth {
  * How a resolver is NAMED in anything a host may log: its `provider` reduced to scheme + host
  * (+ port). For `@bitsocial/bso-resolver` the provider is the raw RPC URL, whose path or query
  * commonly embeds an API key (`https://mainnet.infura.io/v3/<KEY>`), and the resolver itself
- * redacts it in its own logs — so the PROVIDER is never an error key or a log line here. The
- * resolver's `key` is passed through as the host wrote it: naming a resolver is the host's
- * choice, including a key that embeds the URL (`bso-<provider URL>`). A provider that is not a URL (a label such as "viem") is used as it is.
+ * redacts it in its own logs — so the PROVIDER is only ever reported in this form. The
+ * resolver's `key` is different: it is the host's own label, reported exactly as the host
+ * wrote it, including a key that embeds the URL (`bso-<provider URL>`). A provider that is not a URL (a label such as "viem") is used as it is.
  */
 export function providerLabel(provider: string): string {
     try {
@@ -222,14 +222,13 @@ export async function resolveNameThroughCache(opts: {
         }
     }
 
-    // The map is keyed by provider origin. What tells two resolvers on one origin apart is
-    // their position in the host's list: a shared label gets `#<index>`.
-    const labelCounts = new Map<string, number>();
-    for (const r of capable) labelCounts.set(providerLabel(r.provider), (labelCounts.get(providerLabel(r.provider)) ?? 0) + 1);
-    const labelOf = (resolver: NameResolver): string => {
-        const label = providerLabel(resolver.provider);
-        return (labelCounts.get(label) ?? 0) > 1 ? `${label}#${opts.resolvers.indexOf(resolver)}` : label;
-    };
+    // Errors are keyed by the resolver's `key` — its unique id by contract, and how pkc-js keys
+    // its own `resolverErrors`. Nothing ENFORCES that uniqueness, so resolvers sharing a key get
+    // `#<index>` (their position in the host's list) rather than silently overwriting each other.
+    const keyCounts = new Map<string, number>();
+    for (const r of capable) keyCounts.set(r.key, (keyCounts.get(r.key) ?? 0) + 1);
+    const errorKeyOf = (resolver: NameResolver): string =>
+        (keyCounts.get(resolver.key) ?? 0) > 1 ? `${resolver.key}#${opts.resolvers.indexOf(resolver)}` : resolver.key;
 
     const resolverErrors: ResolverErrors = {};
     for (const resolver of health ? health.order(capable) : capable) {
@@ -239,8 +238,12 @@ export async function resolveNameThroughCache(opts: {
             record = await resolver.resolve({ name, log });
         } catch (error) {
             health?.markFailed(resolver);
-            resolverErrors[labelOf(resolver)] = { resolverKey: resolver.key, index: opts.resolvers.indexOf(resolver), error };
-            log.trace(`resolver ${resolver.key} (${labelOf(resolver)}) failed for ${name}, trying the next one`, error);
+            resolverErrors[errorKeyOf(resolver)] = {
+                provider: providerLabel(resolver.provider),
+                index: opts.resolvers.indexOf(resolver),
+                error
+            };
+            log.trace(`resolver ${resolver.key} (${providerLabel(resolver.provider)}) failed for ${name}, trying the next one`, error);
             continue;
         }
         health?.markAnswered(resolver);
