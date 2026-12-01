@@ -125,7 +125,7 @@ export const NAME_RESOLVER_COOLDOWN_MS = 60_000;
 
 /**
  * Which resolvers recently threw — one per voter, in memory only, keyed by resolver INSTANCE
- * (a host's six `BsoResolver`s share one `key`). It only ever REORDERS: a cooling resolver is
+ * (never by `key`, which the host chooses and nothing enforces as unique). It only ever REORDERS: a cooling resolver is
  * still asked when every other one failed, so a cool-down can never turn a reachable registry
  * into an unreachable one.
  */
@@ -171,6 +171,13 @@ export function providerLabel(provider: string): string {
         return provider;
     }
 }
+
+/**
+ * `text` with every URL in it reduced by {@link providerLabel}. A resolver's `key` is the
+ * host's to choose, and the common choice embeds the provider URL (bitsocial-cli's
+ * `createBsoResolvers` uses `bso-<provider URL>`) — so a key is as sensitive as the provider.
+ */
+export const redactUrls = (text: string): string => text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"']+/gi, (url) => providerLabel(url));
 
 /** True when at least one resolver handles `name` — the precondition of {@link resolveNameThroughCache}. */
 export const canResolveName = (resolvers: readonly NameResolver[], name: string): boolean => resolvers.some((r) => r.canResolve({ name }));
@@ -221,8 +228,9 @@ export async function resolveNameThroughCache(opts: {
         }
     }
 
-    // A resolver has no unique id (several share one `key`), so what tells two apart is their
-    // position in the host's list: a label shared by several capable resolvers gets `#<index>`.
+    // A resolver's `key` is meant to be unique but is the host's to choose and may embed the
+    // full provider URL, so it cannot be the map key. What tells two resolvers on one origin
+    // apart is their position in the host's list: a shared label gets `#<index>`.
     const labelCounts = new Map<string, number>();
     for (const r of capable) labelCounts.set(providerLabel(r.provider), (labelCounts.get(providerLabel(r.provider)) ?? 0) + 1);
     const labelOf = (resolver: NameResolver): string => {
@@ -238,8 +246,9 @@ export async function resolveNameThroughCache(opts: {
             record = await resolver.resolve({ name, log });
         } catch (error) {
             health?.markFailed(resolver);
-            resolverErrors[labelOf(resolver)] = { resolverKey: resolver.key, index: opts.resolvers.indexOf(resolver), error };
-            log.trace(`resolver ${resolver.key} (${labelOf(resolver)}) failed for ${name}, trying the next one`, error);
+            const resolverKey = redactUrls(resolver.key);
+            resolverErrors[labelOf(resolver)] = { resolverKey, index: opts.resolvers.indexOf(resolver), error };
+            log.trace(`resolver ${resolverKey} (${labelOf(resolver)}) failed for ${name}, trying the next one`, error);
             continue;
         }
         health?.markAnswered(resolver);
