@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { makeNameResolutionCache, resolveNameThroughCache, NAME_RESOLUTION_MAX_AGE_SECONDS } from "./name-resolution-cache.js";
+import {
+    makeNameResolutionCache,
+    makeNameResolverHealth,
+    resolveNameThroughCache,
+    NAME_RESOLUTION_MAX_AGE_SECONDS,
+    NAME_RESOLVER_COOLDOWN_MS
+} from "./name-resolution-cache.js";
+import { AllNameResolversFailedError } from "../errors.js";
 import { makeMemoryLruStorage } from "../storage/memory.js";
 import { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import type { NameResolver } from "../chain/types.js";
@@ -25,6 +32,7 @@ function countingResolver(records: Record<string, string | undefined>) {
 
 /** Any logger satisfies the resolver API; these tests assert on resolution, not on log output. */
 const LOG = createLogger().child({ namespace: "pubsub-voting:name-resolver:bso-viem" });
+const LOGS = () => LOG;
 
 afterEach(() => vi.useRealTimers());
 
@@ -64,8 +72,8 @@ describe("resolveNameThroughCache", () => {
     it("resolves live once, then serves the cache within the max-age", async () => {
         const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
         const { resolver, calls } = countingResolver({ "memes.bso": KEY });
-        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG })).toEqual({ publicKey: KEY });
-        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG })).toEqual({ publicKey: KEY });
+        expect(await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache, logs: LOGS })).toEqual({ publicKey: KEY });
+        expect(await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache, logs: LOGS })).toEqual({ publicKey: KEY });
         expect(calls()).toBe(1);
     });
 
@@ -74,10 +82,10 @@ describe("resolveNameThroughCache", () => {
         const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
         const records: Record<string, string> = { "memes.bso": KEY };
         const { resolver, calls } = countingResolver(records);
-        await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG });
+        await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache, logs: LOGS });
         records["memes.bso"] = "0x" + "cd".repeat(32); // the name re-points
         vi.advanceTimersByTime((NAME_RESOLUTION_MAX_AGE_SECONDS + 1) * 1000);
-        const record = await resolveNameThroughCache({ resolver, name: "memes.bso", cache, log: LOG });
+        const record = await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache, logs: LOGS });
         expect(record?.publicKey).toBe("0x" + "cd".repeat(32));
         expect(calls()).toBe(2);
     });
@@ -85,15 +93,15 @@ describe("resolveNameThroughCache", () => {
     it("never caches a failed resolution (the caller retries live)", async () => {
         const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
         const { resolver, calls } = countingResolver({ "ghost.bso": undefined });
-        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache, log: LOG })).toBeUndefined();
-        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache, log: LOG })).toBeUndefined();
+        expect(await resolveNameThroughCache({ resolvers: [resolver], name: "ghost.bso", cache, logs: LOGS })).toBeUndefined();
+        expect(await resolveNameThroughCache({ resolvers: [resolver], name: "ghost.bso", cache, logs: LOGS })).toBeUndefined();
         expect(calls()).toBe(2);
     });
 
     it("resolves live every time with no cache (prior behaviour)", async () => {
         const { resolver, calls } = countingResolver({ "memes.bso": KEY });
-        await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log: LOG });
-        await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log: LOG });
+        await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache: undefined, logs: LOGS });
+        await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache: undefined, logs: LOGS });
         expect(calls()).toBe(2);
     });
 
@@ -116,7 +124,150 @@ describe("resolveNameThroughCache", () => {
             }
         };
         const log = createLogger().child({ namespace: "pubsub-voting:name-resolver:bso-viem" });
-        expect(await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log })).toEqual({ publicKey: KEY });
+        expect(await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache: undefined, logs: () => log })).toEqual({ publicKey: KEY });
         expect(seen).toEqual([log]);
+    });
+});
+
+/** One resolver per RPC URL, as a host configures them: same `key`, distinct `provider`. */
+function providerResolver(provider: string, answer: () => string | undefined | Error) {
+    let calls = 0;
+    const resolver: NameResolver = {
+        key: "bso-viem",
+        provider,
+        canResolve: ({ name }) => name.endsWith(".bso"),
+        resolve: async () => {
+            calls += 1;
+            const value = answer();
+            if (value instanceof Error) throw value;
+            return value === undefined ? undefined : { publicKey: value };
+        }
+    };
+    return { resolver, calls: () => calls };
+}
+
+// Issue #76: several resolvers for one TLD are a redundant set, not "the first one, forever".
+describe("resolveNameThroughCache over several resolvers", () => {
+    const OTHER = "0x" + "cd".repeat(32);
+
+    it("fails over to the next resolver when one throws, and caches under the one that answered", async () => {
+        const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
+        const down = providerResolver("https://a.example", () => new Error("rate limit"));
+        const up = providerResolver("https://b.example", () => KEY);
+        const resolvers = [down.resolver, up.resolver];
+        expect(await resolveNameThroughCache({ resolvers, name: "memes.bso", cache, logs: LOGS })).toEqual({ publicKey: KEY });
+        expect([down.calls(), up.calls()]).toEqual([1, 1]);
+        expect(await cache.get({ name: "memes.bso", resolverKey: "bso-viem", provider: "https://b.example" })).toBeDefined();
+        expect(await cache.get({ name: "memes.bso", resolverKey: "bso-viem", provider: "https://a.example" })).toBeUndefined();
+    });
+
+    it("serves a fresh cached answer from ANY resolver before touching the network", async () => {
+        const cache = makeNameResolutionCache(makeMemoryLruStorage(10));
+        const down = providerResolver("https://a.example", () => new Error("rate limit"));
+        const up = providerResolver("https://b.example", () => KEY);
+        const resolvers = [down.resolver, up.resolver];
+        await resolveNameThroughCache({ resolvers, name: "memes.bso", cache, logs: LOGS });
+        // The answer is cached under the SECOND resolver; the first must not be asked again.
+        expect(await resolveNameThroughCache({ resolvers, name: "memes.bso", cache, logs: LOGS })).toEqual({ publicKey: KEY });
+        expect([down.calls(), up.calls()]).toEqual([1, 1]);
+    });
+
+    it("takes the first ANSWER as final: a record, or no record, never asks the next resolver", async () => {
+        const first = providerResolver("https://a.example", () => KEY);
+        const second = providerResolver("https://b.example", () => OTHER);
+        const resolvers = [first.resolver, second.resolver];
+        expect(await resolveNameThroughCache({ resolvers, name: "memes.bso", cache: undefined, logs: LOGS })).toEqual({ publicKey: KEY });
+        expect(second.calls()).toBe(0);
+
+        const empty = providerResolver("https://a.example", () => undefined);
+        const has = providerResolver("https://b.example", () => KEY);
+        expect(
+            await resolveNameThroughCache({ resolvers: [empty.resolver, has.resolver], name: "ghost.bso", cache: undefined, logs: LOGS })
+        ).toBeUndefined();
+        expect(has.calls()).toBe(0);
+    });
+
+    it("skips a resolver that cannot handle the name", async () => {
+        const eth: NameResolver = {
+            key: "eth",
+            provider: "https://a.example",
+            canResolve: ({ name }) => name.endsWith(".eth"),
+            resolve: async () => {
+                throw new Error("must not be asked");
+            }
+        };
+        const bso = providerResolver("https://b.example", () => KEY);
+        expect(await resolveNameThroughCache({ resolvers: [eth, bso.resolver], name: "memes.bso", cache: undefined, logs: LOGS })).toEqual({
+            publicKey: KEY
+        });
+    });
+
+    it("throws ONE short AllNameResolversFailedError carrying every resolver's original error, keyed by provider", async () => {
+        const dump = "RPC Request failed.\n" + "x".repeat(4000); // viem's request dump
+        const errA = new Error(dump);
+        const errB = new Error("fetch failed", { cause: new Error("ECONNRESET") });
+        const a = providerResolver("https://a.example", () => errA);
+        const b = providerResolver("https://b.example", () => errB);
+        const failure: unknown = await resolveNameThroughCache({
+            resolvers: [a.resolver, b.resolver],
+            name: "memes.bso",
+            cache: undefined,
+            logs: LOGS
+        }).catch((e: unknown) => e);
+        expect(failure).toBeInstanceOf(AllNameResolversFailedError);
+        const error = failure as AllNameResolversFailedError;
+        expect(error.message).toContain('All 2 name resolvers failed for community name "memes.bso"');
+        expect(error.message.length).toBeLessThan(200); // never the providers' dumps
+        expect(error.details.name).toBe("memes.bso");
+        expect(Object.keys(error.details.resolverErrors)).toEqual(["https://a.example", "https://b.example"]);
+        // The ORIGINAL thrown objects — full message, stack and cause chain intact.
+        expect(error.details.resolverErrors["https://a.example"]).toEqual({ resolverKey: "bso-viem", error: errA });
+        expect(error.details.resolverErrors["https://b.example"]?.error).toBe(errB);
+    });
+
+    it("logs a single resolver's failure at trace level to THAT resolver's logger", async () => {
+        const failingLog = createLogger().child({ namespace: "pubsub-voting:name-resolver:failing" });
+        const trace = vi.spyOn(failingLog, "trace");
+        const down = providerResolver("https://a.example", () => new Error("rate limit"));
+        const up = providerResolver("https://b.example", () => KEY);
+        await resolveNameThroughCache({
+            resolvers: [down.resolver, up.resolver],
+            name: "memes.bso",
+            cache: undefined,
+            logs: (r) => (r === down.resolver ? failingLog : LOG)
+        });
+        expect(trace).toHaveBeenCalledTimes(1);
+    });
+
+    it("tries a resolver that just threw LAST for the cool-down, then restores the host's order", async () => {
+        vi.useFakeTimers();
+        const health = makeNameResolverHealth();
+        let aDown = true;
+        const a = providerResolver("https://a.example", () => (aDown ? new Error("rate limit") : KEY));
+        const b = providerResolver("https://b.example", () => KEY);
+        const ask = (name: string) => resolveNameThroughCache({ resolvers: [a.resolver, b.resolver], name, cache: undefined, logs: LOGS, health });
+
+        await ask("one.bso"); // a throws, b answers
+        expect([a.calls(), b.calls()]).toEqual([1, 1]);
+        await ask("two.bso"); // a is cooling: b is asked first and answers, a is not hit
+        expect([a.calls(), b.calls()]).toEqual([1, 2]);
+
+        aDown = false;
+        vi.advanceTimersByTime(NAME_RESOLVER_COOLDOWN_MS + 1);
+        await ask("three.bso"); // cool-down over: the host's preferred resolver is first again
+        expect([a.calls(), b.calls()]).toEqual([2, 2]);
+    });
+
+    it("still asks a cooling resolver when every other one fails", async () => {
+        const health = makeNameResolverHealth();
+        let aDown = true;
+        const a = providerResolver("https://a.example", () => (aDown ? new Error("rate limit") : KEY));
+        const b = providerResolver("https://b.example", () => new Error("down"));
+        const resolvers = [a.resolver, b.resolver];
+        await expect(resolveNameThroughCache({ resolvers, name: "memes.bso", cache: undefined, logs: LOGS, health })).rejects.toBeInstanceOf(
+            AllNameResolversFailedError
+        );
+        aDown = false; // both cooling now; a recovered
+        expect(await resolveNameThroughCache({ resolvers, name: "memes.bso", cache: undefined, logs: LOGS, health })).toEqual({ publicKey: KEY });
     });
 });

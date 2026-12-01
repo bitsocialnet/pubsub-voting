@@ -89,13 +89,13 @@ describe("@bitsocial/bso-resolver contract (offline)", () => {
     });
 
     it("resolves a registered name through the pipeline's resolution path", async () => {
-        const record = await resolveNameThroughCache({ resolver, name: "memes.bso", cache: undefined, log: logs(resolver) });
+        const record = await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache: undefined, logs });
         expect(record?.publicKey).toBe(KEY);
         expect(calls).toContain("eth_call"); // it reached the registry — past the resolver's `log` assertion
     });
 
     it("an unregistered name is `undefined` (no record), not a throw", async () => {
-        expect(await resolveNameThroughCache({ resolver, name: "ghost.bso", cache: undefined, log: logs(resolver) })).toBeUndefined();
+        expect(await resolveNameThroughCache({ resolvers: [resolver], name: "ghost.bso", cache: undefined, logs })).toBeUndefined();
     });
 
     it("the publish preflight settles a name against the real resolver with no logger configured", async () => {

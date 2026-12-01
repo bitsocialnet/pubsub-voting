@@ -1,6 +1,13 @@
 import type { Vote } from "../schema/votes.js";
 import type { NameResolver } from "../chain/types.js";
-import { makeNameResolverLogs, resolveNameThroughCache, type NameResolutionCache, type NameResolverLogs } from "./name-resolution-cache.js";
+import {
+    canResolveName,
+    makeNameResolverLogs,
+    resolveNameThroughCache,
+    type NameResolutionCache,
+    type NameResolverHealth,
+    type NameResolverLogs
+} from "./name-resolution-cache.js";
 
 /**
  * Publish-time community-name preflight — the publisher-side twin of the verify pipeline's
@@ -68,6 +75,8 @@ export async function preflightCommunityNames(opts: {
      * injects the ones under its own logger; omitted ⇒ a private root (unit tests).
      */
     nameResolverLogs?: NameResolverLogs;
+    /** The voter's memory of which resolvers recently threw (tried last); omitted ⇒ configured order. */
+    nameResolverHealth?: NameResolverHealth;
 }): Promise<NamePreflightResult> {
     const { votes, nameResolvers, cache } = opts;
     const nameResolverLogs = opts.nameResolverLogs ?? makeNameResolverLogs();
@@ -75,8 +84,7 @@ export async function preflightCommunityNames(opts: {
     for (const v of votes) {
         const name = v.community.name;
         if (!name) continue;
-        const resolver = nameResolvers.find((r) => r.canResolve({ name }));
-        if (!resolver) {
+        if (!canResolveName(nameResolvers, name)) {
             return {
                 ok: false,
                 communityName: name,
@@ -86,9 +94,15 @@ export async function preflightCommunityNames(opts: {
         }
         let record: { publicKey: string } | undefined;
         try {
-            record = await resolveNameThroughCache({ resolver, name, cache, log: nameResolverLogs(resolver) });
+            record = await resolveNameThroughCache({
+                resolvers: nameResolvers,
+                name,
+                cache,
+                logs: nameResolverLogs,
+                health: opts.nameResolverHealth
+            });
         } catch {
-            settled = false; // transient registry outage — never blocks a publish
+            settled = false; // every resolver threw (registry outage) — never blocks a publish
             continue;
         }
         if (!record) {
