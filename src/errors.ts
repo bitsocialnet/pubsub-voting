@@ -277,9 +277,9 @@ export class AllNameResolversFailedError extends Error {
  * never the full RPC URL, whose path or query commonly embeds an API key. When several
  * resolvers for the name share that origin each of them is keyed `<origin>#<index>` instead;
  * `index` — the resolver's position in the host's `nameResolvers` array — is on every entry
- * and always identifies the exact instance. `resolverKey` is the resolver's `key` with any URL
- * inside it reduced the same way (a common key is `bso-<provider URL>`), so it is a label to
- * read, not a value to look the resolver up by — use `index` for that.
+ * and always identifies the exact instance. `resolverKey` is the resolver's `key` exactly as
+ * the host set it — unredacted, so a key that embeds the provider URL (`bso-<provider URL>`)
+ * carries that URL here.
  *
  * `error` is the original thrown value, untouched: message, stack and `cause` chain. NOTE that
  * it is the resolver's own error and may itself name the full URL it called (viem's does);

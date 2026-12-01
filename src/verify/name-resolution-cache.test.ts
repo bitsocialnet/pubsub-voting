@@ -226,7 +226,7 @@ describe("resolveNameThroughCache over several resolvers", () => {
         expect(error.details.resolverErrors["https://b.example"]?.error).toBe(errB);
     });
 
-    it("keys errors by origin only: an API key in the URL's path or query never reaches the error or the log", async () => {
+    it("keys errors by provider origin: an API key in the provider URL's path or query is not in the map key or the log", async () => {
         const log = createLogger().child({ namespace: "pubsub-voting:name-resolver:keyed" });
         const trace = vi.spyOn(log, "trace");
         const a = providerResolver("https://mainnet.infura.example/v3/SECRET-A", () => new Error("rate limit"));
@@ -239,16 +239,6 @@ describe("resolveNameThroughCache over several resolvers", () => {
         }).catch((e: unknown) => e);
         const error = failure as AllNameResolversFailedError;
         expect(Object.keys(error.details.resolverErrors)).toEqual(["https://mainnet.infura.example", "https://rpc.example:8545"]);
-        expect(JSON.stringify(trace.mock.calls.map(([line]) => line))).not.toContain("SECRET");
-
-        // A key that embeds the provider URL (bitsocial-cli's `bso-<provider URL>`) is redacted too.
-        const url = "https://mainnet.infura.example/v3/SECRET-D";
-        const keyed: NameResolver = { ...a.resolver, key: `bso-${url}`, provider: url };
-        const second: unknown = await resolveNameThroughCache({ resolvers: [keyed], name: "memes.bso", cache: undefined, logs: () => log }).catch(
-            (e: unknown) => e
-        );
-        const entry = (second as AllNameResolversFailedError).details.resolverErrors["https://mainnet.infura.example"];
-        expect(entry?.resolverKey).toBe("bso-https://mainnet.infura.example");
         expect(JSON.stringify(trace.mock.calls.map(([line]) => line))).not.toContain("SECRET");
         expect(providerLabel("viem")).toBe("viem"); // a provider that is not a URL is its own label
     });
