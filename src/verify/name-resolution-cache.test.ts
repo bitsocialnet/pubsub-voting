@@ -302,6 +302,37 @@ describe("resolveNameThroughCache over several resolvers", () => {
         expect([a.calls(), b.calls()]).toEqual([2, 2]);
     });
 
+    it("keeps a resolver cooling when an answer to a request sent BEFORE its failure arrives late", async () => {
+        vi.useFakeTimers();
+        const health = makeNameResolverHealth();
+        // A: the first call hangs until released, the second is rate-limited, later ones would answer.
+        let release: (() => void) | undefined;
+        let aCalls = 0;
+        const a: NameResolver = {
+            key: "bso-https://a.example",
+            provider: "https://a.example",
+            canResolve: () => true,
+            resolve: async () => {
+                aCalls += 1;
+                if (aCalls === 1) await new Promise<void>((resolve) => (release = resolve));
+                else if (aCalls === 2) throw new Error("rate limit");
+                return { publicKey: KEY };
+            }
+        };
+        const b = providerResolver("https://b.example", () => KEY);
+        const ask = (name: string) => resolveNameThroughCache({ resolvers: [a, b.resolver], name, cache: undefined, logs: LOGS, health });
+
+        const slow = ask("one.bso"); // sent to A, still in flight
+        vi.advanceTimersByTime(10);
+        await ask("two.bso"); // A is rate-limited AFTER the first request was sent; B answers
+        release?.(); // the first request's answer arrives late
+        await slow;
+
+        await ask("three.bso"); // A must still be cooling: B is asked first, A is not hit
+        expect(aCalls).toBe(2);
+        expect(b.calls()).toBe(2);
+    });
+
     it("still asks a cooling resolver when every other one fails", async () => {
         const health = makeNameResolverHealth();
         let aDown = true;

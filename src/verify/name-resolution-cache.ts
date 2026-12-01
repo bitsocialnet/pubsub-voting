@@ -131,7 +131,13 @@ export const NAME_RESOLVER_COOLDOWN_MS = 60_000;
  */
 export interface NameResolverHealth {
     markFailed(resolver: NameResolver): void;
-    markAnswered(resolver: NameResolver): void;
+    /**
+     * `startedAtMs` is when the answered request was SENT. Lookups overlap (the gossip gate,
+     * every contest's background verifier and preflights share one health object), so an answer
+     * to a request sent BEFORE the resolver's latest failure must not clear that failure — it
+     * says nothing about the resolver's state since.
+     */
+    markAnswered(resolver: NameResolver, startedAtMs: number): void;
     /** `resolvers` with the cooling ones moved to the back; relative order otherwise kept. */
     order(resolvers: readonly NameResolver[]): NameResolver[];
 }
@@ -140,7 +146,10 @@ export function makeNameResolverHealth(): NameResolverHealth {
     const failedAtMs = new WeakMap<NameResolver, number>();
     return {
         markFailed: (resolver) => void failedAtMs.set(resolver, Date.now()),
-        markAnswered: (resolver) => void failedAtMs.delete(resolver),
+        markAnswered: (resolver, startedAtMs) => {
+            const failedAt = failedAtMs.get(resolver);
+            if (failedAt !== undefined && startedAtMs >= failedAt) failedAtMs.delete(resolver);
+        },
         order: (resolvers) => {
             // ONE clock read and ONE pass: classifying twice let a cool-down expiring between the
             // two reads drop a resolver from both halves, i.e. from the lookup altogether.
@@ -234,6 +243,7 @@ export async function resolveNameThroughCache(opts: {
     for (const resolver of health ? health.order(capable) : capable) {
         const log = logs(resolver);
         let record: { publicKey: string } | undefined;
+        const startedAtMs = Date.now();
         try {
             record = await resolver.resolve({ name, log });
         } catch (error) {
@@ -246,7 +256,7 @@ export async function resolveNameThroughCache(opts: {
             log.trace(`resolver ${resolver.key} (${providerLabel(resolver.provider)}) failed for ${name}, trying the next one`, error);
             continue;
         }
-        health?.markAnswered(resolver);
+        health?.markAnswered(resolver, startedAtMs);
         if (record && cache) await cache.set({ name, resolverKey: resolver.key, provider: resolver.provider, publicKey: record.publicKey });
         return record;
     }
