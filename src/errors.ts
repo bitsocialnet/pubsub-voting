@@ -255,16 +255,11 @@ export class AllNameResolversFailedError extends Error {
     readonly details: {
         /** The `community.name` that could not be resolved. */
         name: string;
-        /**
-         * What each resolver threw, keyed by its `provider` (the RPC URL for a
-         * `@bitsocial/bso-resolver`), in the order they were tried. `error` is the original
-         * thrown value — message, stack and `cause` chain intact. Two resolvers sharing one
-         * `provider` share one entry (the later attempt's).
-         */
-        resolverErrors: Record<string, { resolverKey: string; error: unknown }>;
+        /** What each resolver threw — see {@link ResolverErrors}. */
+        resolverErrors: ResolverErrors;
     };
 
-    constructor(communityName: string, resolverErrors: Record<string, { resolverKey: string; error: unknown }>) {
+    constructor(communityName: string, resolverErrors: ResolverErrors) {
         const count = Object.keys(resolverErrors).length;
         super(
             `All ${count} name resolver${count === 1 ? "" : "s"} failed for community name "${communityName}"; ` +
@@ -274,6 +269,21 @@ export class AllNameResolversFailedError extends Error {
         this.details = { name: communityName, resolverErrors };
     }
 }
+
+/**
+ * What each resolver threw, one entry per resolver, in the order they were tried.
+ *
+ * The KEY is the resolver's `provider` reduced to scheme + host (`https://eth.drpc.org`) —
+ * never the full RPC URL, whose path or query commonly embeds an API key. A resolver has no
+ * unique id of its own, so when several resolvers for the name share that origin each of them
+ * is keyed `<origin>#<index>` instead; `index` — the resolver's position in the host's
+ * `nameResolvers` array — is on every entry and always identifies the exact instance.
+ *
+ * `error` is the original thrown value, untouched: message, stack and `cause` chain. NOTE that
+ * it is the resolver's own error and may itself name the full URL it called (viem's does);
+ * only the key and this library's log line are redacted.
+ */
+export type ResolverErrors = Record<string, { resolverKey: string; index: number; error: unknown }>;
 
 /**
  * Emitted (never thrown) on a contest's `error` event when this node's OWN persisted checkpoint

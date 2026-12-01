@@ -2,7 +2,7 @@ import { sha256, stringToHex } from "viem";
 import { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import type { NameResolver } from "../chain/types.js";
 import type { LruStorage } from "../storage/types.js";
-import { AllNameResolversFailedError } from "../errors.js";
+import { AllNameResolversFailedError, type ResolverErrors } from "../errors.js";
 
 /**
  * Persistent cache of community-name resolutions, a port of pkc-js's `NameResolutionCache`
@@ -138,15 +138,38 @@ export interface NameResolverHealth {
 
 export function makeNameResolverHealth(): NameResolverHealth {
     const failedAtMs = new WeakMap<NameResolver, number>();
-    const cooling = (resolver: NameResolver): boolean => {
-        const at = failedAtMs.get(resolver);
-        return at !== undefined && Date.now() - at < NAME_RESOLVER_COOLDOWN_MS;
-    };
     return {
         markFailed: (resolver) => void failedAtMs.set(resolver, Date.now()),
         markAnswered: (resolver) => void failedAtMs.delete(resolver),
-        order: (resolvers) => [...resolvers.filter((r) => !cooling(r)), ...resolvers.filter(cooling)]
+        order: (resolvers) => {
+            // ONE clock read and ONE pass: classifying twice let a cool-down expiring between the
+            // two reads drop a resolver from both halves, i.e. from the lookup altogether.
+            const now = Date.now();
+            const healthy: NameResolver[] = [];
+            const cooling: NameResolver[] = [];
+            for (const resolver of resolvers) {
+                const at = failedAtMs.get(resolver);
+                (at !== undefined && now - at < NAME_RESOLVER_COOLDOWN_MS ? cooling : healthy).push(resolver);
+            }
+            return [...healthy, ...cooling];
+        }
     };
+}
+
+/**
+ * How a resolver is NAMED in anything a host may log: its `provider` reduced to scheme + host
+ * (+ port). For `@bitsocial/bso-resolver` the provider is the raw RPC URL, whose path or query
+ * commonly embeds an API key (`https://mainnet.infura.io/v3/<KEY>`), and the resolver itself
+ * redacts it in its own logs — so the full string must never become an error key or a log
+ * line here. A provider that is not a URL (a label such as "viem") is used as it is.
+ */
+export function providerLabel(provider: string): string {
+    try {
+        const url = new URL(provider);
+        return url.host ? `${url.protocol}//${url.host}` : provider;
+    } catch {
+        return provider;
+    }
 }
 
 /** True when at least one resolver handles `name` — the precondition of {@link resolveNameThroughCache}. */
@@ -198,7 +221,16 @@ export async function resolveNameThroughCache(opts: {
         }
     }
 
-    const resolverErrors: Record<string, { resolverKey: string; error: unknown }> = {};
+    // A resolver has no unique id (several share one `key`), so what tells two apart is their
+    // position in the host's list: a label shared by several capable resolvers gets `#<index>`.
+    const labelCounts = new Map<string, number>();
+    for (const r of capable) labelCounts.set(providerLabel(r.provider), (labelCounts.get(providerLabel(r.provider)) ?? 0) + 1);
+    const labelOf = (resolver: NameResolver): string => {
+        const label = providerLabel(resolver.provider);
+        return (labelCounts.get(label) ?? 0) > 1 ? `${label}#${opts.resolvers.indexOf(resolver)}` : label;
+    };
+
+    const resolverErrors: ResolverErrors = {};
     for (const resolver of health ? health.order(capable) : capable) {
         const log = logs(resolver);
         let record: { publicKey: string } | undefined;
@@ -206,8 +238,8 @@ export async function resolveNameThroughCache(opts: {
             record = await resolver.resolve({ name, log });
         } catch (error) {
             health?.markFailed(resolver);
-            resolverErrors[resolver.provider] = { resolverKey: resolver.key, error };
-            log.trace(`resolver ${resolver.key} (${resolver.provider}) failed for ${name}, trying the next one`, error);
+            resolverErrors[labelOf(resolver)] = { resolverKey: resolver.key, index: opts.resolvers.indexOf(resolver), error };
+            log.trace(`resolver ${resolver.key} (${labelOf(resolver)}) failed for ${name}, trying the next one`, error);
             continue;
         }
         health?.markAnswered(resolver);

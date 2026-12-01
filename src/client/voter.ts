@@ -496,8 +496,8 @@ export interface PubsubVoterOptions {
      * one at a time in this order, the first to ANSWER is final (a record or "no record"),
      * and only a throw moves on to the next — one that threw is tried last for a minute.
      * When all of them throw the check stays pending and the contest emits one
-     * `AllNameResolversFailedError` per retry round (`details.resolverErrors`, keyed by
-     * each resolver's `provider`, holds what each one threw). Omit only
+     * `AllNameResolversFailedError` per retry round (`details.resolverErrors` holds what
+     * each one threw, keyed by its provider's origin — never the full RPC URL). Omit only
      * if no contest's votes carry names — with no resolver for a carried name's TLD,
      * the claim cannot be verified and the bundle is dropped (never counted unchecked).
      * `BsoResolver` >= 0.2.0 handles `.bso` only (the BSIP-13 registry; ENS is gone).

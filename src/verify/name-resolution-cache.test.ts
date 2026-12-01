@@ -4,7 +4,8 @@ import {
     makeNameResolverHealth,
     resolveNameThroughCache,
     NAME_RESOLUTION_MAX_AGE_SECONDS,
-    NAME_RESOLVER_COOLDOWN_MS
+    NAME_RESOLVER_COOLDOWN_MS,
+    providerLabel
 } from "./name-resolution-cache.js";
 import { AllNameResolversFailedError } from "../errors.js";
 import { makeMemoryLruStorage } from "../storage/memory.js";
@@ -221,8 +222,55 @@ describe("resolveNameThroughCache over several resolvers", () => {
         expect(error.details.name).toBe("memes.bso");
         expect(Object.keys(error.details.resolverErrors)).toEqual(["https://a.example", "https://b.example"]);
         // The ORIGINAL thrown objects — full message, stack and cause chain intact.
-        expect(error.details.resolverErrors["https://a.example"]).toEqual({ resolverKey: "bso-viem", error: errA });
+        expect(error.details.resolverErrors["https://a.example"]).toEqual({ resolverKey: "bso-viem", index: 0, error: errA });
         expect(error.details.resolverErrors["https://b.example"]?.error).toBe(errB);
+    });
+
+    it("keys errors by origin only: an API key in the URL's path or query never reaches the error or the log", async () => {
+        const log = createLogger().child({ namespace: "pubsub-voting:name-resolver:keyed" });
+        const trace = vi.spyOn(log, "trace");
+        const a = providerResolver("https://mainnet.infura.example/v3/SECRET-A", () => new Error("rate limit"));
+        const b = providerResolver("https://user:SECRET-B@rpc.example:8545/?apikey=SECRET-C", () => new Error("rate limit"));
+        const failure: unknown = await resolveNameThroughCache({
+            resolvers: [a.resolver, b.resolver],
+            name: "memes.bso",
+            cache: undefined,
+            logs: () => log
+        }).catch((e: unknown) => e);
+        const error = failure as AllNameResolversFailedError;
+        expect(Object.keys(error.details.resolverErrors)).toEqual(["https://mainnet.infura.example", "https://rpc.example:8545"]);
+        expect(JSON.stringify(trace.mock.calls.map(([line]) => line))).not.toContain("SECRET");
+        expect(providerLabel("viem")).toBe("viem"); // a provider that is not a URL is its own label
+    });
+
+    it("tells apart resolvers sharing an origin by their position in the host's list, and counts every one", async () => {
+        const other = providerResolver("https://other.example", () => new Error("down"));
+        const k1 = providerResolver("https://rpc.example/v3/KEY-ONE", () => new Error("rate limit"));
+        const k2 = providerResolver("https://rpc.example/v3/KEY-TWO", () => new Error("rate limit"));
+        const failure: unknown = await resolveNameThroughCache({
+            resolvers: [k1.resolver, other.resolver, k2.resolver],
+            name: "memes.bso",
+            cache: undefined,
+            logs: LOGS
+        }).catch((e: unknown) => e);
+        const error = failure as AllNameResolversFailedError;
+        expect(Object.keys(error.details.resolverErrors)).toEqual(["https://rpc.example#0", "https://other.example", "https://rpc.example#2"]);
+        expect(error.details.resolverErrors["https://rpc.example#2"]?.index).toBe(2);
+        expect(error.message).toContain("All 3 name resolvers failed"); // none collapsed away
+    });
+
+    it("never drops a resolver whose cool-down expires while the order is being computed", () => {
+        vi.useFakeTimers();
+        const health = makeNameResolverHealth();
+        const a = providerResolver("https://a.example", () => KEY).resolver;
+        health.markFailed(a);
+        vi.advanceTimersByTime(NAME_RESOLVER_COOLDOWN_MS - 1);
+        // The clock crosses the cool-down boundary between two reads: 1 ms per Date.now() call.
+        const realNow = Date.now.bind(Date);
+        let reads = 0;
+        const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + reads++);
+        expect(health.order([a])).toEqual([a]);
+        spy.mockRestore();
     });
 
     it("logs a single resolver's failure at trace level to THAT resolver's logger", async () => {
