@@ -6,7 +6,14 @@ import type { RuleCache } from "../rules/cache.js";
 import { dedupeLeaves, evaluateGate, gateBlame, gatePenalize, gateReason, resolveGate } from "../rules/gate.js";
 import { verifyBundleSignature } from "./signature.js";
 import { checkBundleConstraints } from "./constraints.js";
-import { makeNameResolverLogs, resolveNameThroughCache, type NameResolutionCache, type NameResolverLogs } from "./name-resolution-cache.js";
+import {
+    canResolveName,
+    makeNameResolverLogs,
+    resolveNameThroughCache,
+    type NameResolutionCache,
+    type NameResolverHealth,
+    type NameResolverLogs
+} from "./name-resolution-cache.js";
 import type { BundleVerifier, BundleVerdict } from "./types.js";
 
 /**
@@ -78,6 +85,8 @@ export interface BundleVerifierDeps {
      * injects the ones under its own logger; omitted ⇒ a private root (unit tests).
      */
     nameResolverLogs?: NameResolverLogs;
+    /** The voter's memory of which resolvers recently threw (tried last); omitted ⇒ configured order. */
+    nameResolverHealth?: NameResolverHealth;
 }
 
 export function makeBundleVerifier(deps: BundleVerifierDeps): BundleVerifier {
@@ -198,9 +207,16 @@ export function makeBundleVerifier(deps: BundleVerifierDeps): BundleVerifier {
             for (const v of bundle.votes) {
                 const name = v.community.name;
                 if (!name) continue;
-                const resolver = nameResolvers.find((r) => r.canResolve({ name }));
-                if (!resolver) return { valid: false, disposition: "ignore", reason: `no resolver handles community name "${name}"` };
-                const record = await resolveNameThroughCache({ resolver, name, cache: nameResolutionCache, log: nameResolverLogs(resolver) });
+                if (!canResolveName(nameResolvers, name)) {
+                    return { valid: false, disposition: "ignore", reason: `no resolver handles community name "${name}"` };
+                }
+                const record = await resolveNameThroughCache({
+                    resolvers: nameResolvers,
+                    name,
+                    cache: nameResolutionCache,
+                    logs: nameResolverLogs,
+                    health: deps.nameResolverHealth
+                });
                 if (!record) return { valid: false, disposition: "ignore", reason: `community name "${name}" does not resolve` };
                 if (record.publicKey !== v.community.publicKey) {
                     return {

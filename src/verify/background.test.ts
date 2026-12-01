@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { AllNameResolversFailedError } from "../errors.js";
 import pLimit from "p-limit";
 import { z } from "zod";
 import { makeBackgroundVerifier, type BackgroundVerifierDeps } from "./background.js";
@@ -290,6 +291,55 @@ describe("makeBackgroundVerifier", () => {
         expect(h.gateVerified).toEqual([entry.cid.toString()]);
         expect(h.verifier.pendingCount()).toBe(0);
         expect(h.evicted).toHaveLength(0); // infra is nobody's verdict — never an eviction
+    });
+
+    // Issue #76: a host passes one resolver per RPC URL, and the verifier only ever asked the
+    // FIRST that could handle the name — a rate-limited provider was retried forever while the
+    // healthy ones sat unused.
+    it("fails over to the next resolver when the first one throws, with no error and no retry round", async () => {
+        const asked: string[] = [];
+        const at = (provider: string, answer: string | Error): NameResolver => ({
+            key: "bso-viem",
+            provider,
+            canResolve: ({ name }) => name.endsWith(".bso"),
+            resolve: async () => {
+                asked.push(provider);
+                if (answer instanceof Error) throw answer;
+                return { publicKey: answer };
+            }
+        });
+        const h = harness({
+            nameResolvers: [at("https://rate-limited.example", new Error("rate limit")), at("https://healthy.example", KEY_A)]
+        });
+        const entry = await pending(bundle("0x1", { name: "memes.bso" }));
+        h.verifier.enqueue([entry]);
+        await h.verifier.idle();
+
+        expect(asked).toEqual(["https://rate-limited.example", "https://healthy.example"]);
+        expect(h.nameResolved).toEqual([entry.cid.toString()]);
+        expect(h.errors).toEqual([]); // one provider failing is not a contest error
+    });
+
+    it("reports ONE AllNameResolversFailedError per round when every resolver throws, and keeps the bundle pending", async () => {
+        const down = (provider: string): NameResolver => ({
+            key: `bso-${provider}`,
+            provider,
+            canResolve: ({ name }) => name.endsWith(".bso"),
+            resolve: async () => {
+                throw new Error(`${provider} is down`);
+            }
+        });
+        const h = harness({ nameResolvers: [down("https://a.example"), down("https://b.example")] });
+        const entry = await pending(bundle("0x1", { name: "memes.bso" }));
+        h.verifier.enqueue([entry]);
+        await vi.waitFor(() => expect(h.errors.length).toBeGreaterThan(0));
+        h.verifier.stop();
+
+        const first = h.errors[0];
+        expect(first).toBeInstanceOf(AllNameResolversFailedError);
+        expect(Object.keys((first as AllNameResolversFailedError).details.resolverErrors)).toEqual(["bso-https://a.example", "bso-https://b.example"]);
+        expect(h.verifier.pendingCount()).toBe(1); // an outage is never a verdict
+        expect(h.evicted).toEqual([]);
     });
 
     it("retries only the name stage after a resolver infra failure (the gate is not re-read)", async () => {

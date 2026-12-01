@@ -6,7 +6,14 @@ import type { ChainClient, BucketMath, NameResolver } from "../chain/types.js";
 import type { RuleCache } from "../rules/cache.js";
 import { GATE_GRACE_MS, GATE_RETRY_MS } from "./gate-grace.js";
 import { dedupeLeaves, evaluateGate, gateBlame, gatePenalize, gateReason, resolveGate, type GateResult } from "../rules/gate.js";
-import { makeNameResolverLogs, resolveNameThroughCache, type NameResolutionCache, type NameResolverLogs } from "./name-resolution-cache.js";
+import {
+    canResolveName,
+    makeNameResolverLogs,
+    resolveNameThroughCache,
+    type NameResolutionCache,
+    type NameResolverHealth,
+    type NameResolverLogs
+} from "./name-resolution-cache.js";
 import type { VerdictCache } from "./cache.js";
 import type { VerifyFail } from "./types.js";
 
@@ -91,6 +98,8 @@ export interface BackgroundVerifierDeps {
      * injects the ones under its own logger; omitted ⇒ a private root (unit tests).
      */
     nameResolverLogs?: NameResolverLogs;
+    /** The voter's memory of which resolvers recently threw (tried last); omitted ⇒ configured order. */
+    nameResolverHealth?: NameResolverHealth;
     /** The gate's per-CID verdict cache — a settled bundle's terminal verdict is stored here. */
     cache: VerdictCache;
     /** The bundle's gate read confirmed `> 0n` (flip `chainVerified`, kick the tally). */
@@ -409,8 +418,7 @@ export function makeBackgroundVerifier(deps: BackgroundVerifierDeps): Background
         for (const v of item.bundle.votes) {
             const name = v.community.name;
             if (!name || item.resolvedNames[name]) continue;
-            const resolver = nameResolvers.find((r) => r.canResolve({ name }));
-            if (!resolver) {
+            if (!canResolveName(nameResolvers, name)) {
                 // `ignore`-class, view-dependent (a missing resolver differs per verifier) — evict,
                 // never cache (see verify/bundle.ts step 4).
                 notify(() => deps.onEvict(item.cid, { valid: false, disposition: "ignore", reason: `no resolver handles community name "${name}"` }));
@@ -418,7 +426,15 @@ export function makeBackgroundVerifier(deps: BackgroundVerifierDeps): Background
             }
             let resolution = resolutions.get(name);
             if (!resolution) {
-                resolution = limit(() => resolveNameThroughCache({ resolver, name, cache: nameResolutionCache, log: nameResolverLogs(resolver) }));
+                resolution = limit(() =>
+                    resolveNameThroughCache({
+                        resolvers: nameResolvers,
+                        name,
+                        cache: nameResolutionCache,
+                        logs: nameResolverLogs,
+                        health: deps.nameResolverHealth
+                    })
+                );
                 resolutions.set(name, resolution);
             }
             const record = await resolution;

@@ -49,8 +49,10 @@ import { makeVerdictCache } from "../verify/cache.js";
 import {
     LOG_NAMESPACE,
     makeNameResolutionCache,
+    makeNameResolverHealth,
     makeNameResolverLogs,
     type NameResolutionCache,
+    type NameResolverHealth,
     type NameResolverLogs
 } from "../verify/name-resolution-cache.js";
 import { makeStorage } from "../storage/node.js";
@@ -488,8 +490,15 @@ export interface PubsubVoterOptions {
     /**
      * Community-name resolvers, same instances a host gives pkc-js (e.g.
      * `@bitsocial/bso-resolver` for `name.bso`). The tally resolves each vote's
-     * `community.name` claim through the first resolver whose `canResolve` matches and
-     * drops bundles whose name does not resolve to the claimed `publicKey`. Omit only
+     * `community.name` claim through the resolvers whose `canResolve` matches and drops
+     * bundles whose name does not resolve to the claimed `publicKey`. Several resolvers
+     * for one TLD (one `BsoResolver` per RPC URL, say) are a REDUNDANT set: they are asked
+     * one at a time in this order, the first to ANSWER is final (a record or "no record"),
+     * and only a throw moves on to the next — one that threw is tried last for a minute.
+     * When all of them throw, the background verifier keeps the bundle pending and the
+     * contest emits one `AllNameResolversFailedError` per retry round (a LIVE gossip vote
+     * is `ignore`d by the forward-gate instead: nothing retained, no error) (`details.resolverErrors` holds what
+     * each one threw, keyed by the resolver's `key`). Omit only
      * if no contest's votes carry names — with no resolver for a carried name's TLD,
      * the claim cannot be verified and the bundle is dropped (never counted unchecked).
      * `BsoResolver` >= 0.2.0 handles `.bso` only (the BSIP-13 registry; ENS is gone).
@@ -556,6 +565,7 @@ interface ResolvedDeps {
     nameResolvers: NameResolver[];
     /** The per-resolver loggers handed to every `resolve` call (verify/name-resolution-cache.ts). */
     nameResolverLogs: NameResolverLogs;
+    nameResolverHealth: NameResolverHealth;
     /**
      * Engine → voter notifications, fired exactly once per real topic join / leave transition.
      * They drive the voter's lazy fetch-responder lifecycle: the responder is registered while
@@ -1345,6 +1355,7 @@ class ContestEngine {
             bucketMath: this.#bucketMath,
             nameResolvers: deps.nameResolvers,
             nameResolverLogs: deps.nameResolverLogs,
+            nameResolverHealth: deps.nameResolverHealth,
             ruleCaches: gateCaches,
             nameResolutionCache: deps.nameResolutionCache,
             readHead: ({ chain }) => this.#readHead({ chain })
@@ -1361,6 +1372,7 @@ class ContestEngine {
             bucketMath: this.#bucketMath,
             nameResolvers: deps.nameResolvers,
             nameResolverLogs: deps.nameResolverLogs,
+            nameResolverHealth: deps.nameResolverHealth,
             ruleCaches: gateCaches,
             nameResolutionCache: deps.nameResolutionCache,
             readHead: ({ chain }) => this.#readHead({ chain }),
@@ -2212,6 +2224,7 @@ class ContestEngine {
             votes,
             nameResolvers: this.#deps.nameResolvers,
             nameResolverLogs: this.#deps.nameResolverLogs,
+            nameResolverHealth: this.#deps.nameResolverHealth,
             cache: this.#deps.nameResolutionCache
         });
         if (!result.ok) {
@@ -3171,6 +3184,7 @@ export class PubsubVoter implements VoteClient {
             registry: resolveRegistry(options.rules),
             nameResolvers: options.nameResolvers ?? [],
             nameResolverLogs: makeNameResolverLogs(this.logger.child({ namespace: LOG_NAMESPACE })),
+            nameResolverHealth: makeNameResolverHealth(),
             onTopicJoined: this.#onTopicJoined,
             onTopicLeft: this.#onTopicLeft,
             onCheckpointChanged: () => this.#announcer?.notifyChange(),

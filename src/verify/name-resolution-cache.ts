@@ -2,6 +2,7 @@ import { sha256, stringToHex } from "viem";
 import { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import type { NameResolver } from "../chain/types.js";
 import type { LruStorage } from "../storage/types.js";
+import { AllNameResolversFailedError, type ResolverErrors } from "../errors.js";
 
 /**
  * Persistent cache of community-name resolutions, a port of pkc-js's `NameResolutionCache`
@@ -116,22 +117,148 @@ export function makeNameResolverLogs(log?: Logger): NameResolverLogs {
 }
 
 /**
- * The verify pipeline's single resolution path (inline forward-gate AND background verifier):
- * serve from the cache within {@link NAME_RESOLUTION_MAX_AGE_SECONDS}, otherwise resolve live
- * and persist a success. `undefined` (no record) is returned uncached — the pkc-js rule.
+ * How long a resolver that threw is tried LAST instead of in its configured position. Long
+ * enough that a rate-limited provider stops being hit first by every uncached name, short
+ * enough that the host's preferred order comes back by itself once the provider recovers.
+ */
+export const NAME_RESOLVER_COOLDOWN_MS = 60_000;
+
+/**
+ * Which resolvers recently threw — one per voter, in memory only, keyed by resolver INSTANCE
+ * (never by `key`, which the host chooses and nothing enforces as unique). It only ever REORDERS: a cooling resolver is
+ * still asked when every other one failed, so a cool-down can never turn a reachable registry
+ * into an unreachable one.
+ */
+export interface NameResolverHealth {
+    markFailed(resolver: NameResolver): void;
+    /**
+     * `startedAtMs` is when the answered request was SENT. Lookups overlap (the gossip gate,
+     * every contest's background verifier and preflights share one health object), so an answer
+     * to a request sent BEFORE the resolver's latest failure must not clear that failure — it
+     * says nothing about the resolver's state since.
+     */
+    markAnswered(resolver: NameResolver, startedAtMs: number): void;
+    /** `resolvers` with the cooling ones moved to the back; relative order otherwise kept. */
+    order(resolvers: readonly NameResolver[]): NameResolver[];
+}
+
+export function makeNameResolverHealth(): NameResolverHealth {
+    const failedAtMs = new WeakMap<NameResolver, number>();
+    return {
+        markFailed: (resolver) => void failedAtMs.set(resolver, Date.now()),
+        markAnswered: (resolver, startedAtMs) => {
+            const failedAt = failedAtMs.get(resolver);
+            if (failedAt !== undefined && startedAtMs >= failedAt) failedAtMs.delete(resolver);
+        },
+        order: (resolvers) => {
+            // ONE clock read and ONE pass: classifying twice let a cool-down expiring between the
+            // two reads drop a resolver from both halves, i.e. from the lookup altogether.
+            const now = Date.now();
+            const healthy: NameResolver[] = [];
+            const cooling: NameResolver[] = [];
+            for (const resolver of resolvers) {
+                const at = failedAtMs.get(resolver);
+                (at !== undefined && now - at < NAME_RESOLVER_COOLDOWN_MS ? cooling : healthy).push(resolver);
+            }
+            return [...healthy, ...cooling];
+        }
+    };
+}
+
+/**
+ * How a resolver is NAMED in anything a host may log: its `provider` reduced to scheme + host
+ * (+ port). For `@bitsocial/bso-resolver` the provider is the raw RPC URL, whose path or query
+ * commonly embeds an API key (`https://mainnet.infura.io/v3/<KEY>`), and the resolver itself
+ * redacts it in its own logs — so the PROVIDER is only ever reported in this form. The
+ * resolver's `key` is different: it is the host's own label, reported exactly as the host
+ * wrote it, including a key that embeds the URL (`bso-<provider URL>`). A provider that is not a URL (a label such as "viem") is used as it is.
+ */
+export function providerLabel(provider: string): string {
+    try {
+        const url = new URL(provider);
+        return url.host ? `${url.protocol}//${url.host}` : provider;
+    } catch {
+        return provider;
+    }
+}
+
+/** True when at least one resolver handles `name` — the precondition of {@link resolveNameThroughCache}. */
+export const canResolveName = (resolvers: readonly NameResolver[], name: string): boolean => resolvers.some((r) => r.canResolve({ name }));
+
+/**
+ * The library's single resolution path (inline forward-gate, background verifier AND publish
+ * preflight). The configured resolvers that handle `name` are a REDUNDANT set (issue #76):
+ *
+ *   1. A fresh cached answer from ANY of them (within {@link NAME_RESOLUTION_MAX_AGE_SECONDS})
+ *      is served before the network is touched — the cache is keyed per resolver, so an answer
+ *      obtained through the second resolver must not send the next lookup back to the first.
+ *   2. Otherwise they are asked ONE AT A TIME, in the host's order (recently failed ones last,
+ *      see {@link NameResolverHealth}) — sequential like pkc-js's `_resolveViaNameResolvers`,
+ *      never a race: a race multiplies load on the very endpoints whose rate limit is the usual
+ *      failure, and lets the fastest provider rather than the host's preferred one decide vote
+ *      validity.
+ *   3. The FIRST ANSWER IS FINAL — a record or `undefined` (no record; returned uncached, the
+ *      pkc-js rule). Only a THROW moves on to the next resolver. (pkc-js keeps asking on "no
+ *      record"; here that would cost one uncached read per resolver for every junk name on the
+ *      gossip gate — see DESIGN.md "Redundant name resolvers".)
+ *   4. Every resolver threw ⇒ {@link AllNameResolversFailedError}, carrying each one's error.
+ *
+ * Callers check {@link canResolveName} first: "no resolver handles this name" is their verdict
+ * to word, and it must never be confused with either outcome above.
  */
 export async function resolveNameThroughCache(opts: {
-    resolver: NameResolver;
+    resolvers: readonly NameResolver[];
     name: string;
     cache: NameResolutionCache | undefined;
-    /** The resolver's logger (see {@link makeNameResolverLogs}); required by the resolver API. */
-    log: Logger;
+    /** The per-resolver loggers (see {@link makeNameResolverLogs}); `resolve` requires one. */
+    logs: NameResolverLogs;
+    /** The voter's cool-down memory; omitted ⇒ plain configured order (unit tests). */
+    health?: NameResolverHealth | undefined;
 }): Promise<{ publicKey: string } | undefined> {
-    const { resolver, name, cache, log } = opts;
-    const identity = { name, resolverKey: resolver.key, provider: resolver.provider };
-    const cached = await cache?.get({ ...identity, maxAgeSeconds: NAME_RESOLUTION_MAX_AGE_SECONDS });
-    if (cached) return { publicKey: cached.publicKey };
-    const record = await resolver.resolve({ name, log });
-    if (record && cache) await cache.set({ ...identity, publicKey: record.publicKey });
-    return record;
+    const { name, cache, logs, health } = opts;
+    const capable = opts.resolvers.filter((r) => r.canResolve({ name }));
+    if (capable.length === 0) throw new Error(`resolveNameThroughCache: no resolver handles "${name}" (check canResolveName first)`);
+
+    if (cache) {
+        for (const resolver of capable) {
+            const cached = await cache.get({
+                name,
+                resolverKey: resolver.key,
+                provider: resolver.provider,
+                maxAgeSeconds: NAME_RESOLUTION_MAX_AGE_SECONDS
+            });
+            if (cached) return { publicKey: cached.publicKey };
+        }
+    }
+
+    // Errors are keyed by the resolver's `key` — its unique id by contract, and how pkc-js keys
+    // its own `resolverErrors`. Nothing ENFORCES that uniqueness, so resolvers sharing a key get
+    // `#<index>` (their position in the host's list) rather than silently overwriting each other.
+    const keyCounts = new Map<string, number>();
+    for (const r of capable) keyCounts.set(r.key, (keyCounts.get(r.key) ?? 0) + 1);
+    const errorKeyOf = (resolver: NameResolver): string =>
+        (keyCounts.get(resolver.key) ?? 0) > 1 ? `${resolver.key}#${opts.resolvers.indexOf(resolver)}` : resolver.key;
+
+    const resolverErrors: ResolverErrors = {};
+    for (const resolver of health ? health.order(capable) : capable) {
+        const log = logs(resolver);
+        let record: { publicKey: string } | undefined;
+        const startedAtMs = Date.now();
+        try {
+            record = await resolver.resolve({ name, log });
+        } catch (error) {
+            health?.markFailed(resolver);
+            resolverErrors[errorKeyOf(resolver)] = {
+                provider: providerLabel(resolver.provider),
+                index: opts.resolvers.indexOf(resolver),
+                error
+            };
+            log.trace(`resolver ${resolver.key} (${providerLabel(resolver.provider)}) failed for ${name}, trying the next one`, error);
+            continue;
+        }
+        health?.markAnswered(resolver, startedAtMs);
+        if (record && cache) await cache.set({ name, resolverKey: resolver.key, provider: resolver.provider, publicKey: record.publicKey });
+        return record;
+    }
+    throw new AllNameResolversFailedError(name, resolverErrors);
 }

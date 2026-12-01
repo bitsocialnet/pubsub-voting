@@ -237,6 +237,58 @@ export class VoteEvictedError extends Error {
 }
 
 /**
+ * Thrown by the name-resolution path when EVERY configured resolver that handles a community
+ * name threw — the registry could not be asked at all. This is "ask again later", never a
+ * verdict: it is deliberately distinct from "no record" (a resolver ANSWERED, and the name is
+ * unregistered), so a provider outage is never read as a name that does not resolve.
+ *
+ * It reaches a host on a contest's `error` event when the background verifier's round could
+ * not settle a name (the bundle stays pending and the round retries with backoff). On the
+ * live gossip path the forward-gate turns the same throw into an `ignore` verdict — the vote
+ * is not retained and no error is emitted; it counts once it is delivered again. ONE
+ * resolver failing while another answers is not an error and is never emitted — it is only
+ * logged, at trace level, to that resolver's logger.
+ *
+ * `message` is one line on purpose: an RPC client's error carries its whole request dump (viem's
+ * runs to ~4 KB), and this fires once per failed round per contest. Everything is kept on
+ * {@link details} instead, untruncated.
+ */
+export class AllNameResolversFailedError extends Error {
+    readonly details: {
+        /** The `community.name` that could not be resolved. */
+        name: string;
+        /** What each resolver threw — see {@link ResolverErrors}. */
+        resolverErrors: ResolverErrors;
+    };
+
+    constructor(communityName: string, resolverErrors: ResolverErrors) {
+        const count = Object.keys(resolverErrors).length;
+        super(
+            `All ${count} name resolver${count === 1 ? "" : "s"} failed for community name "${communityName}"; ` +
+                `the per-resolver errors are on error.details.resolverErrors`
+        );
+        this.name = "AllNameResolversFailedError";
+        this.details = { name: communityName, resolverErrors };
+    }
+}
+
+/**
+ * What each resolver threw, one entry per resolver, in the order they were tried.
+ *
+ * The KEY is the resolver's `key`, exactly as the host set it — the resolver's unique id, and
+ * the same keying as pkc-js's `resolverErrors`. It is not redacted: a key that embeds the
+ * provider URL (`bso-<provider URL>`) carries that URL here. Should two resolvers for the name
+ * share a key, each is keyed `<key>#<index>` instead of one overwriting the other.
+ *
+ * - `provider` — the resolver's `provider` reduced to scheme + host (`https://eth.drpc.org`),
+ *   never the full RPC URL, whose path or query commonly embeds an API key.
+ * - `index` — the resolver's position in the host's `nameResolvers` array.
+ * - `error` — the original thrown value, untouched: message, stack and `cause` chain. It is
+ *   the resolver's own error and may itself name the full URL it called (viem's does).
+ */
+export type ResolverErrors = Record<string, { provider: string; index: number; error: unknown }>;
+
+/**
  * Emitted (never thrown) on a contest's `error` event when this node's OWN persisted checkpoint
  * snapshot could not be kept ({@link SnapshotFailure} says which way): a blob discarded as
  * unreadable, a restore left incomplete by a transient failure, or a write that kept failing.
