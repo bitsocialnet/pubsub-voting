@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.17](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.16...v0.7.17) (2026-12-01)
+
+### Bug Fixes
+
+* fail over across name resolvers instead of only asking the first ([a884d9b](https://github.com/bitsocialnet/pubsub-voting/commit/a884d9b48b5344fbc464132b4a283bf356f420bc)), closes [#76](https://github.com/bitsocialnet/pubsub-voting/issues/76)
+* keep a resolver cooling when a pre-failure answer arrives late ([38486d0](https://github.com/bitsocialnet/pubsub-voting/commit/38486d061248b0a29d84288a0543d8b1e418e8f5))
+* key resolver errors by provider origin, classify cool-down in one pass ([e5e6a2a](https://github.com/bitsocialnet/pubsub-voting/commit/e5e6a2a6dabc32c47d4ac7b12892f6a0d0c41a01))
+* key resolver errors by the resolver's key ([922b562](https://github.com/bitsocialnet/pubsub-voting/commit/922b5629437839ddcd63171bd02ef5e3d4dde8a1))
+* pass a resolver's key through unredacted ([022cfaf](https://github.com/bitsocialnet/pubsub-voting/commit/022cfafcd8efe32d4c477adc8f563df5df9cd783))
+* redact URLs embedded in a resolver key ([c7f38af](https://github.com/bitsocialnet/pubsub-voting/commit/c7f38af26df55d443a5806f76891b1dc2764ac4a))
+
 ## [0.7.16](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.15...v0.7.16) (2026-11-30)
 
 ### Features
