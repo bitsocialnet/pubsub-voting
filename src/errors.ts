@@ -243,7 +243,9 @@ export class VoteEvictedError extends Error {
  * unregistered), so a provider outage is never read as a name that does not resolve.
  *
  * It reaches a host on a contest's `error` event when the background verifier's round could
- * not settle a name (the bundle stays pending and the round retries with backoff). ONE
+ * not settle a name (the bundle stays pending and the round retries with backoff). On the
+ * live gossip path the forward-gate turns the same throw into an `ignore` verdict — the vote
+ * is not retained and no error is emitted; it counts once it is delivered again. ONE
  * resolver failing while another answers is not an error and is never emitted — it is only
  * logged, at trace level, to that resolver's logger.
  *

@@ -495,8 +495,9 @@ export interface PubsubVoterOptions {
      * for one TLD (one `BsoResolver` per RPC URL, say) are a REDUNDANT set: they are asked
      * one at a time in this order, the first to ANSWER is final (a record or "no record"),
      * and only a throw moves on to the next — one that threw is tried last for a minute.
-     * When all of them throw the check stays pending and the contest emits one
-     * `AllNameResolversFailedError` per retry round (`details.resolverErrors` holds what
+     * When all of them throw, the background verifier keeps the bundle pending and the
+     * contest emits one `AllNameResolversFailedError` per retry round (a LIVE gossip vote
+     * is `ignore`d by the forward-gate instead: nothing retained, no error) (`details.resolverErrors` holds what
      * each one threw, keyed by its provider's origin — never the full RPC URL). Omit only
      * if no contest's votes carry names — with no resolver for a carried name's TLD,
      * the claim cannot be verified and the bundle is dropped (never counted unchecked).
