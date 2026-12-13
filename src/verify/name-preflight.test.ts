@@ -14,6 +14,7 @@ function resolverTo(publicKey: string | undefined): NameResolver {
         key: "test",
         provider: "test",
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async () => (publicKey === undefined ? undefined : { publicKey })
     };
 }
@@ -23,7 +24,7 @@ describe("preflightCommunityNames", () => {
         const canResolve = vi.fn(() => true);
         const result = await preflightCommunityNames({
             votes: [{ community: { publicKey: KEY }, vote: 1 }],
-            nameResolvers: [{ key: "t", provider: "t", canResolve, resolve: async () => undefined }],
+            nameResolvers: [{ key: "t", provider: "t", canResolve, normalize: ({ name }) => name, resolve: async () => undefined }],
             cache: undefined
         });
         expect(result).toEqual({ ok: true, settled: true });
@@ -48,6 +49,24 @@ describe("preflightCommunityNames", () => {
         expect(result).toMatchObject({ ok: false, communityName: "memes.eth", claimedPublicKey: KEY });
         expect((result as { reason: string }).reason).toContain("no resolver handles");
         expect((result as { resolvedPublicKey?: string }).resolvedPublicKey).toBeUndefined();
+    });
+
+    it("fails a name that is not in normalized form, before any resolution (issue #81)", async () => {
+        const resolve = vi.fn(async () => {
+            throw new Error("not in normalized form"); // what bso-resolver >= 0.3.0 does — read as an outage, it would pass
+        });
+        const result = await preflightCommunityNames({
+            votes: [named("Memes.bso")],
+            nameResolvers: [{ ...resolverTo(KEY), resolve }],
+            cache: undefined
+        });
+        expect(result).toEqual({
+            ok: false,
+            communityName: "Memes.bso",
+            claimedPublicKey: KEY,
+            reason: 'community name "Memes.bso" is not in normalized form (normalized: "memes.bso")'
+        });
+        expect(resolve).not.toHaveBeenCalled();
     });
 
     it("fails when the name resolves to no record", async () => {
@@ -80,6 +99,7 @@ describe("preflightCommunityNames", () => {
             key: "down",
             provider: "test",
             canResolve: () => true,
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 throw new Error("registry down");
             }
@@ -96,7 +116,7 @@ describe("preflightCommunityNames", () => {
         };
         const result = await preflightCommunityNames({
             votes: [named("memes.bso")],
-            nameResolvers: [{ key: "test", provider: "test", canResolve: () => true, resolve }],
+            nameResolvers: [{ key: "test", provider: "test", canResolve: () => true, normalize: ({ name }) => name, resolve }],
             cache
         });
         expect(result).toEqual({ ok: true, settled: true });

@@ -3164,6 +3164,17 @@ export class PubsubVoter implements VoteClient {
         // fetch service. Throws MissingPubsubError / MissingBlockstoreError / MissingFetchError
         // at construction (not a lazy failure on the first publish/fetch) and narrows the handles.
         const { pubsub, blockstore, fetch } = requireHeliaServices(options.helia);
+        // Same fail-fast for the resolvers: the spelling check (issue #81) calls `normalize` on
+        // every resolver that handles a name, so one written against the pre-0.3.0 seam would
+        // otherwise surface as a TypeError mid-verify. pkc-js refuses such a resolver too.
+        for (const resolver of options.nameResolvers ?? []) {
+            if (typeof resolver.normalize !== "function") {
+                throw new TypeError(
+                    `name resolver "${resolver.key}" has no normalize() — required since @bitsocial/bso-resolver 0.3.0 ` +
+                        "and by pkc-js's NameResolverInterface; see DESIGN.md \"Tally\""
+                );
+            }
+        }
         // Persistent caches, opened lazily (no disk is touched until a contest verifies): the
         // gate-result store and the name-resolution cache, both shared across every contest on
         // this voter. sqlite under dataPath on Node, IndexedDB in the browser, in-memory for

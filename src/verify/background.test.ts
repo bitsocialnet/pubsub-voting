@@ -103,6 +103,7 @@ function resolver(map: Record<string, string | Error>): NameResolver {
         key: "test",
         provider: "test",
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async ({ name }) => {
             const entry = map[name];
             if (entry instanceof Error) throw entry;
@@ -262,6 +263,21 @@ describe("makeBackgroundVerifier", () => {
         expect(h.cache.get(b!.cid)).toBeUndefined();
     });
 
+    it("evicts a name that is not in normalized form instead of holding it as an outage (issue #81)", async () => {
+        const resolve = vi.fn(async () => {
+            throw new Error("not in normalized form"); // what bso-resolver >= 0.3.0 does
+        });
+        const h = harness({ nameResolvers: [{ ...resolver({}), resolve }] });
+        const entry = await pending(bundle("0x1", { name: "Memes.bso" }));
+        h.verifier.enqueue([entry]);
+        await h.verifier.idle();
+
+        expect(h.evicted).toEqual([{ cid: entry.cid.toString(), disposition: "ignore" }]);
+        expect(resolve).not.toHaveBeenCalled();
+        expect(h.errors).toEqual([]); // not an outage
+        expect(h.verifier.pendingCount()).toBe(0);
+    });
+
     it("keeps bundles pending through an infra failure, surfaces onError, and settles on retry", async () => {
         const wallet = padAddress("0x1").toLowerCase();
         let failures = 1;
@@ -302,6 +318,7 @@ describe("makeBackgroundVerifier", () => {
             key: "bso-viem",
             provider,
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 asked.push(provider);
                 if (answer instanceof Error) throw answer;
@@ -325,6 +342,7 @@ describe("makeBackgroundVerifier", () => {
             key: `bso-${provider}`,
             provider,
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 throw new Error(`${provider} is down`);
             }
@@ -349,6 +367,7 @@ describe("makeBackgroundVerifier", () => {
             key: "flaky",
             provider: "test",
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 if (failures > 0) {
                     failures--;
@@ -611,6 +630,7 @@ describe("makeBackgroundVerifier", () => {
                 key: "flaky",
                 provider: "test",
                 canResolve: ({ name }) => name.endsWith(".bso"),
+                normalize: ({ name }) => name.toLowerCase(),
                 resolve: async () => {
                     if (registryDown) throw new Error("resolver down");
                     return { publicKey: KEY_A };
@@ -636,6 +656,7 @@ describe("makeBackgroundVerifier", () => {
                 key: "slow",
                 provider: "test",
                 canResolve: ({ name }) => name.endsWith(".bso"),
+                normalize: ({ name }) => name.toLowerCase(),
                 resolve: async () => {
                     await answered;
                     return { publicKey: KEY_A };
