@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.8.0](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.17...v0.8.0) (2026-12-13)
+
+### ⚠ BREAKING CHANGES
+
+* NameResolver now requires normalize({ name }): string,
+  matching pkc-js's NameResolverInterface, and the PubsubVoter constructor
+  throws a TypeError for a resolver without it. Hosts must pass
+  @bitsocial/bso-resolver >= 0.3.0 (or a custom resolver implementing
+  normalize).
+
+### Bug Fixes
+
+* bound community.name at 253 UTF-8 bytes, not UTF-16 code units ([4d0a129](https://github.com/bitsocialnet/pubsub-voting/commit/4d0a129958bcc09ec2092715db104ff5ed5647f6)), closes [#79](https://github.com/bitsocialnet/pubsub-voting/issues/79)
+* refuse a community name that is not in normalized form ([dfdc893](https://github.com/bitsocialnet/pubsub-voting/commit/dfdc8934edbe3b5135096a799313159f2ff62c7b)), closes [#81](https://github.com/bitsocialnet/pubsub-voting/issues/81)
+
+### Build System
+
+* **deps:** drop the overrides block, bump release-it to 21.2.0 ([c31802d](https://github.com/bitsocialnet/pubsub-voting/commit/c31802d52b091520871ee5a6903292c079d321fd))
+
+### Dependencies
+
+* **deps:** bump pkc-js to 0.0.185 ([7b8856d](https://github.com/bitsocialnet/pubsub-voting/commit/7b8856dc98d67e9677065a2a9602475b2a1cb1e5)), closes [#71](https://github.com/bitsocialnet/pubsub-voting/issues/71)
+* **deps:** bump viem to 2.58.10 and bso-resolver to 0.3.2 ([b9d9caa](https://github.com/bitsocialnet/pubsub-voting/commit/b9d9caaa7e872bf5bc084ec3b6431c2987623f0a))
+
 ## [0.7.17](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.16...v0.7.17) (2026-12-01)
 
 ### Bug Fixes
