@@ -26,6 +26,29 @@ describe("CommunitySchema", () => {
         expect(CommunitySchema.safeParse({ name: "me mes.bso", publicKey: KEY }).success).toBe(false);
     });
 
+    it("bounds the name at 253 UTF-8 bytes, not 253 UTF-16 code units (BSIP-18)", () => {
+        const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+        // ASCII: one byte per code unit, so the boundary is the same either way.
+        const ascii253 = `${"a".repeat(249)}.bso`;
+        expect(ascii253.length).toBe(253);
+        expect(CommunitySchema.safeParse({ name: ascii253, publicKey: KEY }).success).toBe(true);
+        expect(CommunitySchema.safeParse({ name: `a${ascii253}`, publicKey: KEY }).success).toBe(false);
+        // Non-ASCII: "é" is one UTF-16 code unit but two UTF-8 bytes. 100 code units, 196 bytes…
+        const under = `${"é".repeat(96)}.bso`;
+        expect(utf8Bytes(under)).toBe(196);
+        expect(CommunitySchema.safeParse({ name: under, publicKey: KEY }).success).toBe(true);
+        // …while 200 code units are 396 bytes: well under 253 code units, well over 253 bytes.
+        const over = `${"é".repeat(196)}.bso`;
+        expect(over.length).toBe(200);
+        expect(utf8Bytes(over)).toBe(396);
+        expect(CommunitySchema.safeParse({ name: over, publicKey: KEY }).success).toBe(false);
+        // Exactly 253 bytes is the last valid length: 124 × 2 + ".bso" = 252, plus one ASCII byte.
+        const exact = `a${"é".repeat(124)}.bso`;
+        expect(utf8Bytes(exact)).toBe(253);
+        expect(CommunitySchema.safeParse({ name: exact, publicKey: KEY }).success).toBe(true);
+        expect(CommunitySchema.safeParse({ name: `a${exact}`, publicKey: KEY }).success).toBe(false);
+    });
+
     it("rejects a domain in the publicKey slot — identity must be the B58 key, not a re-pointable domain", () => {
         expect(CommunitySchema.safeParse({ publicKey: "business.eth" }).success).toBe(false);
     });

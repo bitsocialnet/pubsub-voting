@@ -46,6 +46,13 @@ function isDottedDomain(x: string): boolean {
     return labels.length >= 2 && labels.every((label) => label.length > 0 && !/\s/.test(label));
 }
 
+/** BSIP-18's `community.name` ceiling, in UTF-8 bytes. */
+const MAX_NAME_BYTES = 253;
+const utf8 = new TextEncoder();
+function utf8ByteLength(x: string): number {
+    return utf8.encode(x).length;
+}
+
 /**
  * The community being voted for: identified by its `publicKey`, with an
  * optional resolvable domain `name` (e.g. "memes.bso"). Community identity — the key the
@@ -67,10 +74,12 @@ export const CommunitySchema = z.object({
     name: z
         .string()
         .min(1)
-        // The DNS hostname ceiling. A wire-shape hygiene bound, not a criteria knob: it makes a
-        // vote entry's size finite so the per-message cap is derivable from the criteria alone
-        // (see DESIGN.md "Message size cap").
-        .max(253)
+        // The DNS hostname ceiling, in UTF-8 BYTES (BSIP-18; every BSIP length is UTF-8 bytes).
+        // A wire-shape hygiene bound, not a criteria knob: it makes a vote entry's size finite so
+        // the per-message cap is derivable from the criteria alone (see DESIGN.md "Message size
+        // cap"). Not zod's `.max(253)`: that counts UTF-16 code units, and `isDottedDomain`
+        // admits non-ASCII labels, so a 253-unit name could be up to 759 bytes on the wire.
+        .refine((s) => utf8ByteLength(s) <= MAX_NAME_BYTES, `name must be at most ${MAX_NAME_BYTES} UTF-8 bytes`)
         .refine(isDottedDomain, "name must be a resolvable domain with a TLD (e.g. memes.bso)")
         .optional(),
     publicKey: z
