@@ -76,7 +76,7 @@
     "@libp2p/identify": "4.1.18",
     "@libp2p/tcp": "11.0.32",
     "@multiformats/multiaddr": "13.0.3",
-    "@pkcprotocol/pkc-js": "0.0.167",
+    "@pkcprotocol/pkc-js": "0.0.185",
     "@release-it/conventional-changelog": "12.0.0",
     "@types/better-sqlite3": "7.6.13",
     "@vitest/coverage-v8": "5.0.3",
@@ -91,9 +91,9 @@
   },
   "overrides": {
     "@pkcprotocol/pkc-js": {
-      "undici": "8.12.3",
+      "undici": "8.14.1",
       "uuid": "14.0.3",
-      "ws": "8.22.0",
+      "ws": "8.23.1",
       "probe-image-size": "7.4.0"
     },
     "get-uri": {
