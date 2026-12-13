@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { z } from "zod";
 import { privateKeyToAccount } from "viem/accounts";
 import { makeBundleVerifier } from "./bundle.js";
@@ -63,6 +63,7 @@ function resolver(map: Record<string, string>): NameResolver {
         key: "test",
         provider: "test",
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async ({ name }) => {
             const publicKey = map[name];
             return publicKey === undefined ? undefined : { publicKey };
@@ -225,6 +226,29 @@ describe("makeBundleVerifier", () => {
         const verdict = await verifier({ balance: 1n, names: { "memes.bso": KEY_A } }).verify(bundle);
         expect(verdict.valid).toBe(false);
         if (!verdict.valid) expect(verdict.disposition).toBe("ignore");
+    });
+
+    it("drops a name that is not in normalized form without asking the resolver (issue #81)", async () => {
+        const bundle = await signedBundle([{ community: { name: "Memes.bso", publicKey: KEY_A }, vote: 1 }]);
+        const resolve = vi.fn(async () => {
+            throw new Error("not in normalized form"); // what bso-resolver >= 0.3.0 does
+        });
+        const v = makeBundleVerifier({
+            criteria: bizCriteria(),
+            criteriaCid: CRITERIA_CID,
+            chainId: CHAIN_ID,
+            registry: builtinRegistry,
+            chain: fakeChain(1n),
+            bucketMath: makeBucketMath(bizCriteria().blocksPerBucket),
+            nameResolvers: [{ ...resolver({}), resolve }]
+        });
+        // A refusal, not an outage: the verify returns a verdict instead of throwing.
+        expect(await v.verify(bundle)).toEqual({
+            valid: false,
+            disposition: "ignore",
+            reason: 'community name "Memes.bso" is not in normalized form (normalized: "memes.bso")'
+        });
+        expect(resolve).not.toHaveBeenCalled();
     });
 
     it("drops a name that does not resolve (ignore, not reject)", async () => {

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
     makeNameResolutionCache,
     makeNameResolverHealth,
+    nameSpellingProblem,
     resolveNameThroughCache,
     NAME_RESOLUTION_MAX_AGE_SECONDS,
     NAME_RESOLVER_COOLDOWN_MS,
@@ -22,6 +23,7 @@ function countingResolver(records: Record<string, string | undefined>) {
         key: "bso-viem",
         provider: "viem",
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async ({ name }) => {
             calls += 1;
             const publicKey = records[name];
@@ -115,6 +117,7 @@ describe("resolveNameThroughCache", () => {
             key: "bso-viem",
             provider: "viem",
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async ({ log }) => {
                 const given: unknown = log;
                 if (!given || (typeof given !== "object" && typeof given !== "function")) {
@@ -137,6 +140,7 @@ function providerResolver(provider: string, answer: () => string | undefined | E
         key: `bso-${provider}`,
         provider,
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async () => {
             calls += 1;
             const value = answer();
@@ -193,6 +197,7 @@ describe("resolveNameThroughCache over several resolvers", () => {
             key: "eth",
             provider: "https://a.example",
             canResolve: ({ name }) => name.endsWith(".eth"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 throw new Error("must not be asked");
             }
@@ -312,6 +317,7 @@ describe("resolveNameThroughCache over several resolvers", () => {
             key: "bso-https://a.example",
             provider: "https://a.example",
             canResolve: () => true,
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 aCalls += 1;
                 if (aCalls === 1) await new Promise<void>((resolve) => (release = resolve));
@@ -344,5 +350,46 @@ describe("resolveNameThroughCache over several resolvers", () => {
         );
         aDown = false; // both cooling now; a recovered
         expect(await resolveNameThroughCache({ resolvers, name: "memes.bso", cache: undefined, logs: LOGS, health })).toEqual({ publicKey: KEY });
+    });
+});
+
+// Issue #81: bso-resolver >= 0.3.0 THROWS from `resolve` for a name that is not its own
+// normalized spelling, and a throw reads as an outage — so the spelling is checked first.
+describe("nameSpellingProblem", () => {
+    const at = (over: Partial<NameResolver> = {}): NameResolver => ({
+        key: "bso",
+        provider: "test",
+        canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
+        resolve: async () => undefined,
+        ...over
+    });
+
+    it("is undefined for a name every capable resolver accepts as written", () => {
+        expect(nameSpellingProblem({ resolvers: [at(), at()], name: "memes.bso" })).toBeUndefined();
+    });
+
+    it("names the normalized spelling when the name is not in normalized form", () => {
+        expect(nameSpellingProblem({ resolvers: [at()], name: "Memes.bso" })).toBe(
+            'community name "Memes.bso" is not in normalized form (normalized: "memes.bso")'
+        );
+    });
+
+    it("says the name has no valid spelling when normalize throws", () => {
+        const resolver = at({
+            normalize: () => {
+                throw new Error("disallowed character");
+            }
+        });
+        expect(nameSpellingProblem({ resolvers: [resolver], name: "me\u200bmes.bso" })).toBe(
+            'community name "me\u200bmes.bso" has no normalized form'
+        );
+    });
+
+    it("consults only the resolvers that handle the name, and any one of them can refuse it", () => {
+        const eth = at({ canResolve: ({ name }) => name.endsWith(".eth"), normalize: () => "refuses.eth" });
+        expect(nameSpellingProblem({ resolvers: [eth, at()], name: "memes.bso" })).toBeUndefined();
+        const strict = at({ normalize: ({ name }) => name.replace("-", "") });
+        expect(nameSpellingProblem({ resolvers: [at(), strict], name: "my-memes.bso" })).toContain("not in normalized form");
     });
 });

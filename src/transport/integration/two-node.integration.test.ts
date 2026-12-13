@@ -130,6 +130,7 @@ function bsoResolver(publicKey: string): NameResolver {
         key: "instant",
         provider: "test",
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async () => ({ publicKey })
     };
 }

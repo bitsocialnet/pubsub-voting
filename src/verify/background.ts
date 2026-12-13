@@ -9,6 +9,7 @@ import { dedupeLeaves, evaluateGate, gateBlame, gatePenalize, gateReason, resolv
 import {
     canResolveName,
     makeNameResolverLogs,
+    nameSpellingProblem,
     resolveNameThroughCache,
     type NameResolutionCache,
     type NameResolverHealth,
@@ -422,6 +423,13 @@ export function makeBackgroundVerifier(deps: BackgroundVerifierDeps): Background
                 // `ignore`-class, view-dependent (a missing resolver differs per verifier) — evict,
                 // never cache (see verify/bundle.ts step 4).
                 notify(() => deps.onEvict(item.cid, { valid: false, disposition: "ignore", reason: `no resolver handles community name "${name}"` }));
+                return "evicted";
+            }
+            // Before resolving: a resolver THROWS for a spelling it does not accept, which would
+            // read as an outage and hold the bundle pending forever (issue #81).
+            const misspelled = nameSpellingProblem({ resolvers: nameResolvers, name });
+            if (misspelled) {
+                notify(() => deps.onEvict(item.cid, { valid: false, disposition: "ignore", reason: misspelled }));
                 return "evicted";
             }
             let resolution = resolutions.get(name);

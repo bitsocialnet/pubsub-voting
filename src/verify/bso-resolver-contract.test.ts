@@ -5,7 +5,7 @@ import { decodeFunctionData, encodeAbiParameters, namehash, type Hex } from "vie
 import { BsoResolver } from "@bitsocial/bso-resolver";
 import { createLogger } from "@pkcprotocol/pkc-logger";
 import type { NameResolver } from "../chain/types.js";
-import { makeNameResolverLogs, resolveNameThroughCache } from "./name-resolution-cache.js";
+import { makeNameResolverLogs, nameSpellingProblem, resolveNameThroughCache } from "./name-resolution-cache.js";
 import { preflightCommunityNames } from "./name-preflight.js";
 
 /**
@@ -92,6 +92,27 @@ describe("@bitsocial/bso-resolver contract (offline)", () => {
         const record = await resolveNameThroughCache({ resolvers: [resolver], name: "memes.bso", cache: undefined, logs });
         expect(record?.publicKey).toBe(KEY);
         expect(calls).toContain("eth_call"); // it reached the registry — past the resolver's `log` assertion
+    });
+
+    // Issue #81: why the spelling is checked BEFORE resolving. The real resolver throws for a
+    // non-normalized name, and a throw is what the pipeline reads as an outage.
+    it("normalizes offline, and throws from resolve() for a spelling it does not accept", async () => {
+        expect(resolver.normalize({ name: "memes.bso" })).toBe("memes.bso");
+        expect(resolver.normalize({ name: "Memes.bso" })).toBe("memes.bso");
+        await expect(resolver.resolve({ name: "Memes.bso", log: logs(resolver) })).rejects.toThrow();
+        expect(nameSpellingProblem({ resolvers: [resolver], name: "Memes.bso" })).toBe(
+            'community name "Memes.bso" is not in normalized form (normalized: "memes.bso")'
+        );
+        expect(nameSpellingProblem({ resolvers: [resolver], name: "memes.bso" })).toBeUndefined();
+    });
+
+    it("the publish preflight refuses a non-normalized name against the real resolver", async () => {
+        const result = await preflightCommunityNames({
+            votes: [{ community: { name: "Memes.bso", publicKey: KEY }, vote: 1 }],
+            nameResolvers: [resolver],
+            cache: undefined
+        });
+        expect(result).toMatchObject({ ok: false, communityName: "Memes.bso" });
     });
 
     it("an unregistered name is `undefined` (no record), not a throw", async () => {

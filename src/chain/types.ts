@@ -89,6 +89,15 @@ export interface NameResolver {
     /** True when this resolver handles the name's TLD (e.g. ends with ".bso"). */
     canResolve: (opts: { name: string }) => boolean;
     /**
+     * The one accepted spelling of a name this resolver handles (ENSIP-15 for
+     * `@bitsocial/bso-resolver` >= 0.3.0): synchronous, offline, the name unchanged when it is
+     * already normalized, a THROW when it has no valid spelling. Required, as in pkc-js's
+     * `NameResolverInterface`: `resolve` throws for a non-normalized name, and a throw from
+     * `resolve` reads as an outage, so the library checks the spelling first and refuses a
+     * name that is not its own normalized form (issue #81; see DESIGN.md "Tally").
+     */
+    normalize: (opts: { name: string }) => string;
+    /**
      * Tear the resolver down. The HOST owns its resolvers and calls this itself — the
      * library never does (the same instances usually serve the host's pkc-js too).
      */

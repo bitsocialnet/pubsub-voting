@@ -3,6 +3,7 @@ import type { NameResolver } from "../chain/types.js";
 import {
     canResolveName,
     makeNameResolverLogs,
+    nameSpellingProblem,
     resolveNameThroughCache,
     type NameResolutionCache,
     type NameResolverHealth,
@@ -20,7 +21,8 @@ import {
  *
  * The failure split mirrors the pipeline's `reject`/`ignore` philosophy, adapted to the
  * publisher (who, unlike a relayer, can always just fix the vote and retry):
- *   - definitive from this node's view — no resolver handles the TLD, the name has no record,
+ *   - definitive from this node's view — no resolver handles the TLD, the name is not in its
+ *     resolvers' normalized spelling (`Memes.bso`), the name has no record,
  *     or it resolves to a DIFFERENT key than the vote claims — fails the preflight; every
  *     verifier sharing this node's view would drop the bundle the same way.
  *   - transient — the resolver THREW (registry RPC down) — passes the preflight with
@@ -92,6 +94,11 @@ export async function preflightCommunityNames(opts: {
                 reason: `no resolver handles community name "${name}"`
             };
         }
+        // Before resolving: a resolver THROWS for a spelling it does not accept, and a throw
+        // passes this preflight as an outage — the vote would be signed and published for every
+        // honest verifier to drop (issue #81).
+        const misspelled = nameSpellingProblem({ resolvers: nameResolvers, name });
+        if (misspelled) return { ok: false, communityName: name, claimedPublicKey: v.community.publicKey, reason: misspelled };
         let record: { publicKey: string } | undefined;
         try {
             record = await resolveNameThroughCache({

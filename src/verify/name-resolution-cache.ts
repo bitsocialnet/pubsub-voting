@@ -186,6 +186,36 @@ export function providerLabel(provider: string): string {
 export const canResolveName = (resolvers: readonly NameResolver[], name: string): boolean => resolvers.some((r) => r.canResolve({ name }));
 
 /**
+ * Why `name` is not an acceptable spelling, or `undefined` when it is — the second precondition
+ * of {@link resolveNameThroughCache}, after {@link canResolveName} (issue #81). A port of pkc-js's
+ * `findNameNormalizationProblem`: every resolver that handles the name must return it UNCHANGED
+ * from `normalize`; a different spelling, or a throw (no valid spelling at all), refuses it.
+ *
+ * This exists because `@bitsocial/bso-resolver` >= 0.3.0 THROWS from `resolve` for a name that is
+ * not its own normalized form (`Memes.bso`), and a throw from `resolve` means "the resolver
+ * failed, ask again later": unchecked, a mis-spelled name reads as a registry outage — held
+ * pending by the background verifier, and passed by the publish preflight, which fails open on
+ * outages. A spelling is a local, synchronous fact about the name, so it is a verdict instead.
+ *
+ * Every capable resolver is asked, not just the first: they may run different normalizers, and
+ * a name one of them would refuse to resolve is not a name the redundant set can settle.
+ */
+export function nameSpellingProblem(opts: { resolvers: readonly NameResolver[]; name: string }): string | undefined {
+    const { name } = opts;
+    for (const resolver of opts.resolvers) {
+        if (!resolver.canResolve({ name })) continue;
+        let normalized: string;
+        try {
+            normalized = resolver.normalize({ name });
+        } catch {
+            return `community name "${name}" has no normalized form`;
+        }
+        if (normalized !== name) return `community name "${name}" is not in normalized form (normalized: "${normalized}")`;
+    }
+    return undefined;
+}
+
+/**
  * The library's single resolution path (inline forward-gate, background verifier AND publish
  * preflight). The configured resolvers that handle `name` are a REDUNDANT set (issue #76):
  *
@@ -203,8 +233,10 @@ export const canResolveName = (resolvers: readonly NameResolver[], name: string)
  *      gossip gate — see DESIGN.md "Redundant name resolvers".)
  *   4. Every resolver threw ⇒ {@link AllNameResolversFailedError}, carrying each one's error.
  *
- * Callers check {@link canResolveName} first: "no resolver handles this name" is their verdict
- * to word, and it must never be confused with either outcome above.
+ * Callers check {@link canResolveName} and then {@link nameSpellingProblem} first: "no resolver
+ * handles this name" and "this is not the name's normalized spelling" are their verdicts to word,
+ * and must never be confused with either outcome above — a resolver asked to resolve a spelling
+ * it does not accept THROWS, which would read as an outage.
  */
 export async function resolveNameThroughCache(opts: {
     resolvers: readonly NameResolver[];

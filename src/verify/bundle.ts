@@ -9,6 +9,7 @@ import { checkBundleConstraints } from "./constraints.js";
 import {
     canResolveName,
     makeNameResolverLogs,
+    nameSpellingProblem,
     resolveNameThroughCache,
     type NameResolutionCache,
     type NameResolverHealth,
@@ -192,7 +193,8 @@ export function makeBundleVerifier(deps: BundleVerifierDeps): BundleVerifier {
             }
 
             // 4. Community-name resolution (network) — a carried name is a claim, verified against
-            //    the registry. A name that has no resolver, does not resolve, or resolves to a
+            //    the registry. A name that has no resolver, is not in its resolvers' normalized
+            //    spelling (checked offline, before resolving — issue #81), does not resolve, or resolves to a
             //    different publicKey than the vote claims drops the whole bundle. These failures
             //    are `ignore`, not `reject`: v1 resolves at head, so they are view-/clock-dependent
             //    (a missing resolver differs per verifier; a re-point produces a transient window
@@ -210,6 +212,8 @@ export function makeBundleVerifier(deps: BundleVerifierDeps): BundleVerifier {
                 if (!canResolveName(nameResolvers, name)) {
                     return { valid: false, disposition: "ignore", reason: `no resolver handles community name "${name}"` };
                 }
+                const misspelled = nameSpellingProblem({ resolvers: nameResolvers, name });
+                if (misspelled) return { valid: false, disposition: "ignore", reason: misspelled };
                 const record = await resolveNameThroughCache({
                     resolvers: nameResolvers,
                     name,

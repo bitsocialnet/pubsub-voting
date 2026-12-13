@@ -114,6 +114,7 @@ function gatedResolver(publicKey: string): { resolver: NameResolver; release: ()
             key: "gated",
             provider: "test",
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 calls += 1;
                 if (calls === 1) throw new Error("registry briefly down"); // fails the preflight open
@@ -131,6 +132,7 @@ function instantResolver(publicKey: string | undefined): NameResolver {
         key: "instant",
         provider: "test",
         canResolve: ({ name }) => name.endsWith(".bso"),
+        normalize: ({ name }) => name.toLowerCase(),
         resolve: async () => (publicKey === undefined ? undefined : { publicKey })
     };
 }
@@ -566,6 +568,45 @@ describe("Contest read view + tally", () => {
         })).publish()).rejects.toThrow(/no resolver handles/);
     });
 
+    it("construction refuses a name resolver with no normalize() (issue #81), as pkc-js does", () => {
+        const { normalize: _dropped, ...legacy } = instantResolver(VALID_KEY);
+        expect(
+            () =>
+                new PubsubVoter({
+                    dataPath: false,
+                    helia: fakeHelia(),
+                    chains: stubChains(),
+                    // A pre-0.3.0 BsoResolver, or a custom resolver written against the old seam.
+                    nameResolvers: [legacy as unknown as NameResolver]
+                })
+        ).toThrow(/name resolver "instant" has no normalize\(\)/);
+    });
+
+    // Issue #81: bso-resolver >= 0.3.0 throws from `resolve` for a non-normalized spelling, and the
+    // preflight fails open on a throw — so unchecked, this vote was signed and published.
+    it("publish() rejects InvalidCommunityNameError when the carried name is not in normalized form", async () => {
+        const { helia, publish } = spyableHelia();
+        const resolve = vi.fn(async () => {
+            throw new Error("not in normalized form");
+        });
+        const voter = new PubsubVoter({ dataPath: false,
+            helia,
+            chains: stubChains(),
+            nameResolvers: [{ ...instantResolver(VALID_KEY), resolve }]
+        });
+        const vote = await voter.createContestVote({
+            criteria: bizCriteria(),
+            votes: [{ community: { name: "Memes.bso", publicKey: VALID_KEY }, vote: 1 }],
+            signer: fakeSigner()
+        });
+        const error = await vote.publish().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(InvalidCommunityNameError);
+        expect((error as InvalidCommunityNameError).communityName).toBe("Memes.bso");
+        expect((error as Error).message).toContain('normalized: "memes.bso"');
+        expect(resolve).not.toHaveBeenCalled();
+        expect(publish).not.toHaveBeenCalled();
+    });
+
     // Issue #73: the resolver API requires a `log`; the voter hands each resolver a child of its
     // own logger, which is the host's `logger.instance` when one is given (mirrors pkc-js).
     it("hands a resolver the child `pubsub-voting:name-resolver:<key>` of the host's logger instance", async () => {
@@ -575,6 +616,7 @@ describe("Contest read view + tally", () => {
             key: "bso-viem",
             provider: "test",
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async ({ log }) => {
                 seen.push(log);
                 log("resolved for the test"); // lands in the host's buffer, not a private one
@@ -669,6 +711,7 @@ describe("Contest read view + tally", () => {
             key: "flaky",
             provider: "test",
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 calls += 1;
                 if (calls === 1) throw new Error("registry down"); // the preflight's call
@@ -3534,6 +3577,7 @@ describe("publisher verification states", () => {
             key: "flaky",
             provider: "test",
             canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name.toLowerCase(),
             resolve: async () => {
                 if (registryDown) throw new Error("registry briefly down");
                 return { publicKey: VALID_KEY };
