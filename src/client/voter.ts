@@ -522,8 +522,8 @@ export interface PubsubVoterOptions {
         buffer?: { maxBytes: number };
     };
     /**
-     * Delegated Routing V1 router base URLs to ANNOUNCE provider records to (one unsigned
-     * `PUT /routing/v1/providers/`, at most 100 CIDs per request, across all joined contests:
+     * Delegated Routing V1 router base URLs to ANNOUNCE provider records to (signed
+     * `PUT /routing/v1/providers/` requests of at most 100 CIDs, across all joined contests:
      * each contest's criteria CID + current checkpoint root + chunk CIDs — hourly, debounced
      * on checkpoint/root changes, and on `self:peer:update` address changes). Absent or empty
      * means never announce — the default, correct for plain clients: only a publicly dialable
