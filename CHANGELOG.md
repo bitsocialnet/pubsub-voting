@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.1](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.0...v0.8.1) (2026-12-18)
+
+### Bug Fixes
+
+* announce with the provider records Kubo sends, at most 100 CIDs per request ([476d871](https://github.com/bitsocialnet/pubsub-voting/commit/476d87146658b772c5466a2bdcd8ffe1a19db4ad)), closes [#78](https://github.com/bitsocialnet/pubsub-voting/issues/78)
+
 ## [0.8.0](https://github.com/bitsocialnet/pubsub-voting/compare/v0.7.17...v0.8.0) (2026-12-13)
 
 ### ⚠ BREAKING CHANGES
