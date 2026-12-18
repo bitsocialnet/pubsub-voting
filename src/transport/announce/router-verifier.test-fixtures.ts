@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { privateKeyFromRaw } from "@libp2p/crypto/keys";
+import type { PrivateKey } from "@libp2p/interface";
 import { bases } from "multiformats/basics";
 import { decode as decodeMultihash } from "multiformats/hashes/digest";
 
@@ -182,25 +184,17 @@ export function verifyProvidersBody(body: string, now: number = Date.now()): Ver
     return { valid: true };
 }
 
-/** An ed25519 test peer: a real key plus the peer id derived from it, as libp2p derives one. */
+/** An ed25519 test peer: a real libp2p private key plus the peer id derived from it. */
 export interface TestPeer {
     peerId: string;
-    /** Signs like libp2p's `Ed25519PrivateKey.sign`: raw ed25519 over the bytes it is handed. */
-    sign(data: Uint8Array): Uint8Array;
+    privateKey: PrivateKey;
 }
-
-/** Protobuf header of an ed25519 `PublicKey`: `Type = 1`, `Data` = the 32 raw key bytes. */
-const ED25519_PUBLIC_KEY_PROTOBUF_PREFIX = Buffer.from([0x08, 0x01, 0x12, 0x20]);
 
 /** Generate a peer whose id embeds its public key — the only kind whose records can be verified. */
 export function createTestPeer(): TestPeer {
-    const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-    const raw = Buffer.from((publicKey.export({ format: "jwk" }) as { x: string }).x, "base64url");
-    const protobuf = Buffer.concat([ED25519_PUBLIC_KEY_PROTOBUF_PREFIX, raw]);
-    // Identity multihash: code 0x00, then the length (36 — one varint byte).
-    const multihash = Buffer.concat([Buffer.from([0x00, protobuf.length]), protobuf]);
-    return {
-        peerId: bases.base58btc.baseEncode(multihash),
-        sign: (data) => crypto.sign(null, data, privateKey)
-    };
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const { d, x } = privateKey.export({ format: "jwk" }) as { d: string; x: string };
+    // libp2p's raw ed25519 private key: the 32-byte seed, then the 32-byte public key
+    const key = privateKeyFromRaw(Buffer.concat([Buffer.from(d, "base64url"), Buffer.from(x, "base64url")]));
+    return { peerId: key.publicKey.toString(), privateKey: key };
 }

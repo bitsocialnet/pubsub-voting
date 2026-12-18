@@ -3,7 +3,7 @@ import { CID } from "multiformats/cid";
 
 /**
  * A minimal **Delegated Routing V1** HTTP server — the benchmarks' stand-in for the HTTP content
- * routers a pkc-js host configures (`@helia/delegated-routing-v1-http-api-client`, no DHT). Two
+ * routers a pkc-js host configures (`@pkcprotocol/delegated-routing-v1-http-api-client`, no DHT). Two
  * sides, mirroring the production router (pkc-http-router):
  *
  *   - `GET /routing/v1/providers/{cid}` answers with the known provider records for that CID,

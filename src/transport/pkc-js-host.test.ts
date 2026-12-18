@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { multiaddr } from "@multiformats/multiaddr";
 import { CID } from "multiformats/cid";
 import * as raw from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -6,7 +9,7 @@ import PKC from "@pkcprotocol/pkc-js";
 import { PubsubVoter } from "../client/voter.js";
 import { topicFor } from "../topic.js";
 import { adaptBlockstore } from "./helia.js";
-import { requireAnnounceSigner, signedProvidersBody } from "./announce/record.js";
+import { makeAnnouncer } from "./announce/node.js";
 import { verifyProvidersBody } from "./announce/router-verifier.test-fixtures.js";
 import { bizCriteria, realSigner, stubChains } from "../test-fixtures.js";
 
@@ -70,16 +73,44 @@ describe("pkc-js host contract (offline)", () => {
         // be reachable where libp2p keeps it, and libp2p's `PrivateKey.sign` over the payload
         // digest must be what the router's verifier accepts for THIS node's peer id. A fake signer
         // could only prove the fixture agrees with itself.
-        const signer = requireAnnounceSigner(helia.libp2p);
-        const body = await signedProvidersBody(
-            {
-                peerId: helia.libp2p.peerId.toString(),
-                addrs: ["/ip4/203.0.113.5/tcp/4001"],
-                keys: ["bafyreihjvjzva7reg5ot6e6ahu74z2nppohcvkmk4rrykg2voike3vfjcu"],
-                timestamp: Date.now()
+        const bodies: string[] = [];
+        const errors: unknown[] = [];
+        const router = http.createServer((req, res) => {
+            let body = "";
+            req.on("data", (chunk) => (body += chunk));
+            req.on("end", () => {
+                bodies.push(body);
+                res.end("{}");
+            });
+        });
+        await new Promise<void>((resolve) => router.listen(0, "127.0.0.1", resolve));
+        // The node listens on nothing here, so it is given an address to announce; the key and peer id are its own.
+        const { libp2p } = helia;
+        const announcer = makeAnnouncer({
+            routerUrls: [`http://127.0.0.1:${(router.address() as AddressInfo).port}`],
+            libp2p: {
+                peerId: libp2p.peerId,
+                components: (libp2p as unknown as { components: { privateKey: unknown } }).components,
+                getMultiaddrs: () => [multiaddr("/ip4/203.0.113.5/tcp/4001")],
+                addEventListener: () => {},
+                removeEventListener: () => {}
             },
-            signer
-        );
+            keys: async () => ["bafyreihjvjzva7reg5ot6e6ahu74z2nppohcvkmk4rrykg2voike3vfjcu"],
+            debounceMs: 1,
+            onError: (_url, error) => errors.push(error)
+        });
+        try {
+            announcer.start();
+            announcer.notifyChange();
+            await vi.waitFor(() => expect(bodies.length + errors.length).toBeGreaterThan(0));
+        } finally {
+            announcer.stop();
+            router.closeAllConnections();
+            await new Promise((resolve) => router.close(resolve));
+        }
+        expect(errors).toEqual([]);
+        const body = bodies[0]!;
+        expect(JSON.parse(body).Providers[0].Payload.ID).toBe(libp2p.peerId.toString());
 
         expect(verifyProvidersBody(body)).toEqual({ valid: true });
     });

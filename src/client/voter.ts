@@ -523,7 +523,7 @@ export interface PubsubVoterOptions {
     };
     /**
      * Delegated Routing V1 router base URLs to ANNOUNCE provider records to (one unsigned
-     * `PUT /routing/v1/providers` per router, `Keys` batched across all joined contests:
+     * `PUT /routing/v1/providers/`, at most 100 CIDs per request, across all joined contests:
      * each contest's criteria CID + current checkpoint root + chunk CIDs — hourly, debounced
      * on checkpoint/root changes, and on `self:peer:update` address changes). Absent or empty
      * means never announce — the default, correct for plain clients: only a publicly dialable
@@ -531,7 +531,8 @@ export interface PubsubVoterOptions {
      * announcer is a Node-only module, stubbed inert by the package.json `browser` remap).
      * QUERYING needs no URLs here — `#discoverProviders` rides the injected node's
      * `libp2p.contentRouting`, which the host wires its routers into; this option exists only
-     * because the pinned js stack has no working announce path (`provide()` is a noop). See
+     * because the host's content router may have no working announce path (upstream's `provide()` is
+     * a noop). See
      * DESIGN.md "Deferred pkc-js work", provider-record announces.
      */
     httpRouterUrls?: string[];
