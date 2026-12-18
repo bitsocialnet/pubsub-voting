@@ -8,7 +8,7 @@ import { CID } from "multiformats/cid";
  *
  *   - `GET /routing/v1/providers/{cid}` answers with the known provider records for that CID,
  *     after an artificial latency that models a real over-the-internet router lookup;
- *   - `PUT /routing/v1/providers` accepts kubo-shape announces
+ *   - `PUT /routing/v1/providers/` accepts kubo-shape announces
  *     (`{ Providers: [{ Signature, Payload: { ID, Addrs, Keys, Timestamp } }] }`) — this is what
  *     the seeder's `httpRouterUrls` announcer writes, so the cold-join bench exercises the
  *     announce path end-to-end instead of a hardcoded record. Production verifies the IPIP-0526
@@ -129,7 +129,8 @@ export async function startRouter(options: RouterOptions = {}): Promise<RunningR
             }
 
             // --- the announce path: signed kubo-shape PUT, one record per (key, peer) ---
-            if (req.url === "/routing/v1/providers" && req.method === "PUT") {
+            // Kubo and our announcer PUT with a trailing slash
+            if (/^\/routing\/v1\/providers\/?$/.test(req.url ?? "") && req.method === "PUT") {
                 let body: {
                     Providers?: Array<{
                         Signature?: string;
