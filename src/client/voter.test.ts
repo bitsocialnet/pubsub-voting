@@ -3,6 +3,7 @@ import { z } from "zod";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { base58btc } from "multiformats/bases/base58";
+import { multiaddr } from "@multiformats/multiaddr";
 import type { PeerId } from "@libp2p/interface";
 import PkcLogger, { createLogger, type Logger } from "@pkcprotocol/pkc-logger";
 import { PubsubVoter, republishIntervalBuckets, makeHeadReader, type PublishingState } from "./voter.js";
@@ -2129,7 +2130,7 @@ describe("provider-record announcer (httpRouterUrls)", () => {
     /**
      * The seeder's identity: a real ed25519 key, because the record is signed with it and the
      * routers recover the verifying key from the announced peer id (see
-     * `transport/announce/record.ts`). A made-up peer id string cannot stand in.
+     * `transport/announce/node.ts`). A made-up peer id string cannot stand in.
      */
     const SEEDER = createTestPeer();
 
@@ -2140,7 +2141,7 @@ describe("provider-record announcer (httpRouterUrls)", () => {
      */
     function announcerHarness() {
         vi.useFakeTimers();
-        const fetchSpy = vi.fn(async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0) }));
+        const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
         vi.stubGlobal("fetch", fetchSpy);
         const pubsub = {
             publish: async () => ({ recipients: [{ toString: () => "recipient1" } as unknown as PeerId] }),
@@ -2158,8 +2159,8 @@ describe("provider-record announcer (httpRouterUrls)", () => {
                 peerId: { toString: () => SEEDER.peerId },
                 // Where a running libp2p node keeps its signing key (the public interface exposes
                 // only the derived peer id) — the announcer signs every record with it.
-                components: { privateKey: { sign: (data: Uint8Array) => SEEDER.sign(data) } },
-                getMultiaddrs: () => [PUBLIC_ADDR, "/ip4/127.0.0.1/tcp/4001"].map((a) => ({ toString: () => a })),
+                components: { privateKey: SEEDER.privateKey },
+                getMultiaddrs: () => [PUBLIC_ADDR, "/ip4/127.0.0.1/tcp/4001"].map((a) => multiaddr(a)),
                 addEventListener: () => {},
                 removeEventListener: () => {}
             },
@@ -2198,7 +2199,7 @@ describe("provider-record announcer (httpRouterUrls)", () => {
         const rootA = (await (a as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord()).root.toString();
         const criteriaCidOf = (topic: string) => topic.slice(TOPIC_PREFIX.length);
         for (const put of h.bodies()) {
-            expect(put.url).toMatch(/^http:\/\/router-[ab]\.example\/routing\/v1\/providers$/);
+            expect(put.url).toMatch(/^http:\/\/router-[ab]\.example\/routing\/v1\/providers\/$/);
             expect(put.method).toBe("PUT");
             // Signed, and signed over the bytes actually sent: an unsigned record is a 403 from
             // every router running pkc-http-router (issue #38), i.e. an undiscoverable seeder.
@@ -2235,7 +2236,7 @@ describe("provider-record announcer (httpRouterUrls)", () => {
 
     it("a failing router surfaces through each joined contest's error event (announce failures are not silent)", async () => {
         const h = announcerHarness();
-        h.fetchSpy.mockResolvedValue({ ok: false, status: 503, arrayBuffer: async () => new ArrayBuffer(0) });
+        h.fetchSpy.mockImplementation(async () => new Response("", { status: 503 }));
         const voter = new PubsubVoter({
             dataPath: false,
             helia: h.helia,

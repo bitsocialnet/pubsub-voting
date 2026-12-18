@@ -2,9 +2,13 @@ import { describe, it, expect, vi } from "vitest";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
-import { makeAnnouncer, announceableAddrs, sentinelAddrs } from "./node.js";
+import { multiaddr } from "@multiformats/multiaddr";
+import { CID } from "multiformats/cid";
+import * as raw from "multiformats/codecs/raw";
+import { identity } from "multiformats/hashes/identity";
+import { makeAnnouncer } from "./node.js";
 import { makeAnnouncer as makeBrowserAnnouncer } from "./browser.js";
-import { requireAnnounceSigner, signedProvidersBody } from "./record.js";
+import { requireAnnounceKey } from "./signer.js";
 import { createTestPeer, rawPayload, verifyProvidersBody, type VerifyResult } from "./router-verifier.test-fixtures.js";
 import { MissingPrivateKeyError } from "../../errors.js";
 import type { AnnouncerLibp2p, AnnouncerOptions } from "./types.js";
@@ -18,8 +22,9 @@ interface ReceivedPut {
     body: {
         Providers: Array<{
             Schema: string;
+            Protocol?: string;
             Signature?: string;
-            Payload: { ID: string; Addrs: string[]; Keys: string[]; Timestamp?: number };
+            Payload: { ID: string; Addrs: string[]; Keys: string[]; Timestamp?: number; AdvisoryTTL?: number };
         }>;
     };
     /** The production router's verdict on this record, mirrored by the fixture verifier. */
@@ -92,11 +97,13 @@ const DNS_ADDR = "/dns4/example.libp2p.direct/tcp/443/tls/ws";
  */
 const PEER = createTestPeer();
 
+/** A valid CID per label (the label itself, as an identity-hashed raw block). */
+const cidOf = (label: string): string => CID.createV1(raw.code, identity.digest(new TextEncoder().encode(label))).toString();
+
 /**
  * A fake libp2p carrying a peer id + address set, capturing the `self:peer:update` listener. The
  * signing key sits on `components.privateKey`, where a running libp2p node actually keeps it (the
- * public `Libp2p` interface exposes only the derived peer id), and signs like libp2p's
- * `Ed25519PrivateKey`: raw ed25519 over whatever bytes it is handed.
+ * public `Libp2p` interface exposes only the derived peer id).
  */
 function fakeLibp2p(addrs: string[] = [PUBLIC_ADDR, "/ip4/127.0.0.1/tcp/4001"]): AnnouncerLibp2p & {
     fireAddressChange: () => void;
@@ -105,8 +112,8 @@ function fakeLibp2p(addrs: string[] = [PUBLIC_ADDR, "/ip4/127.0.0.1/tcp/4001"]):
     const listeners = new Set<() => void>();
     return {
         peerId: { toString: () => PEER.peerId },
-        components: { privateKey: { sign: (data: Uint8Array) => PEER.sign(data) } },
-        getMultiaddrs: () => addrs.map((a) => ({ toString: () => a })),
+        components: { privateKey: PEER.privateKey },
+        getMultiaddrs: () => addrs.map((a) => multiaddr(a)),
         addEventListener: (_type, listener) => listeners.add(listener),
         removeEventListener: (_type, listener) => listeners.delete(listener),
         fireAddressChange: () => listeners.forEach((l) => l()),
@@ -118,7 +125,7 @@ function fakeLibp2p(addrs: string[] = [PUBLIC_ADDR, "/ip4/127.0.0.1/tcp/4001"]):
 function testAnnouncer(overrides: Partial<AnnouncerOptions> & Pick<AnnouncerOptions, "routerUrls">) {
     return makeAnnouncer({
         libp2p: fakeLibp2p(),
-        keys: async () => ["bafyCriteria"],
+        keys: async () => [cidOf("bafyCriteria")],
         debounceMs: 25,
         intervalMs: 60_000,
         timeoutMs: 1_000,
@@ -126,95 +133,14 @@ function testAnnouncer(overrides: Partial<AnnouncerOptions> & Pick<AnnouncerOpti
     });
 }
 
-describe("announceableAddrs", () => {
-    it("keeps public ip4/ip6 and DNS addrs, judging circuit/webrtc addrs by their leading component", () => {
-        expect(
-            announceableAddrs([
-                PUBLIC_ADDR,
-                "/ip6/2001:db8::1/tcp/4001",
-                DNS_ADDR,
-                "/dnsaddr/bootstrap.libp2p.io",
-                "/ip4/203.0.113.5/udp/4001/webrtc-direct/certhash/uEiA",
-                "/ip4/203.0.113.9/tcp/4001/p2p/12D3KooWRelay/p2p-circuit"
-            ])
-        ).toEqual([
-            PUBLIC_ADDR,
-            "/ip6/2001:db8::1/tcp/4001",
-            DNS_ADDR,
-            "/dnsaddr/bootstrap.libp2p.io",
-            "/ip4/203.0.113.5/udp/4001/webrtc-direct/certhash/uEiA",
-            "/ip4/203.0.113.9/tcp/4001/p2p/12D3KooWRelay/p2p-circuit"
-        ]);
-    });
-
-    it("drops loopback, private, link-local, CGNAT, and ULA addrs", () => {
-        expect(
-            announceableAddrs([
-                "/ip4/127.0.0.1/tcp/4001",
-                "/ip4/10.0.0.2/tcp/4001",
-                "/ip4/172.31.0.2/tcp/4001",
-                "/ip4/192.168.1.2/tcp/4001",
-                "/ip4/169.254.0.2/tcp/4001",
-                "/ip4/100.64.0.2/tcp/4001",
-                "/ip6/::1/tcp/4001",
-                "/ip6/fe80::1/tcp/4001",
-                "/ip6/fd00::1/tcp/4001",
-                "/memory/0"
-            ])
-        ).toEqual([]);
-    });
-
-    it("passes exactly-unspecified addrs through as the router's rewrite sentinel", () => {
-        expect(
-            announceableAddrs([
-                "/ip4/0.0.0.0/tcp/4001",
-                "/ip6/::/tcp/4001",
-                "/ip4/0.0.0.1/tcp/4001", // "this network" but NOT the unspecified addr — still dropped
-                "/ip4/192.168.1.2/tcp/4001"
-            ])
-        ).toEqual(["/ip4/0.0.0.0/tcp/4001", "/ip6/::/tcp/4001"]);
-    });
-});
-
-describe("sentinelAddrs", () => {
-    it("derives deduped wildcard sentinels from non-loopback interface addrs, keeping port/transport/p2p suffix", () => {
-        expect(
-            sentinelAddrs([
-                `/ip4/127.0.0.1/tcp/4001/p2p/${PEER.peerId}`,
-                `/ip4/192.168.1.7/tcp/4001/p2p/${PEER.peerId}`,
-                `/ip4/172.31.0.1/tcp/4001/p2p/${PEER.peerId}`, // same port as above — dedupes
-                `/ip4/192.168.1.7/tcp/4002/ws/p2p/${PEER.peerId}`,
-                `/ip6/fd00::1/tcp/4001/p2p/${PEER.peerId}`
-            ])
-        ).toEqual([
-            `/ip4/0.0.0.0/tcp/4001/p2p/${PEER.peerId}`,
-            `/ip4/0.0.0.0/tcp/4002/ws/p2p/${PEER.peerId}`,
-            `/ip6/::/tcp/4001/p2p/${PEER.peerId}`
-        ]);
-    });
-
-    it("derives nothing from loopback-only, already-unspecified, or non-IP addrs", () => {
-        expect(
-            sentinelAddrs([
-                "/ip4/127.0.0.1/tcp/4001",
-                "/ip6/::1/tcp/4001",
-                "/ip4/0.0.0.0/tcp/4001",
-                "/ip6/::/tcp/4001",
-                "/dns4/example.libp2p.direct/tcp/443/tls/ws",
-                "/memory/0"
-            ])
-        ).toEqual([]);
-    });
-});
-
 describe("makeAnnouncer (node)", () => {
-    it("PUTs one kubo-shape record per router with all keys batched, normalizing trailing slashes", async () => {
+    it("PUTs the record Kubo sends to every router, all keys in one request, normalizing trailing slashes", async () => {
         const a = await startMockRouter();
         const b = await startMockRouter();
         try {
             const announcer = testAnnouncer({
                 routerUrls: [a.url, b.url.replace(/\/$/, "")], // with and without trailing slash
-                keys: async () => ["bafyCriteria1", "bafyRoot1", "bafyCriteria2", "bafyRoot2"]
+                keys: async () => [cidOf("bafyCriteria1"), cidOf("bafyRoot1"), cidOf("bafyCriteria2"), cidOf("bafyRoot2")]
             });
             announcer.start();
             announcer.notifyChange();
@@ -224,17 +150,79 @@ describe("makeAnnouncer (node)", () => {
                 expect(router.puts).toHaveLength(1);
                 const put = router.puts[0]!;
                 expect(put.method).toBe("PUT");
-                expect(put.url).toBe("/routing/v1/providers");
+                expect(put.url).toBe("/routing/v1/providers/");
                 expect(put.body.Providers).toHaveLength(1);
-                const { Schema, Payload } = put.body.Providers[0]!;
-                expect(Schema).toBe("peer");
+                const { Schema, Protocol, Payload } = put.body.Providers[0]!;
+                // pkc-http-router stores and serves the protocol; boxo-based routers take only "bitswap"
+                expect(Schema).toBe("bitswap");
+                expect(Protocol).toBe("transport-bitswap");
+                expect(Payload.AdvisoryTTL).toBe(86_400_000_000_000); // 24h in nanoseconds
                 expect(Payload.ID).toBe(PEER.peerId);
-                expect(Payload.Keys).toEqual(["bafyCriteria1", "bafyRoot1", "bafyCriteria2", "bafyRoot2"]);
+                expect(Payload.Keys).toEqual([cidOf("bafyCriteria1"), cidOf("bafyRoot1"), cidOf("bafyCriteria2"), cidOf("bafyRoot2")]);
                 expect(Payload.Addrs).toEqual([PUBLIC_ADDR]); // loopback filtered client-side
             }
         } finally {
             await a.stop();
             await b.stop();
+        }
+    });
+
+    it("splits more than 100 keys into requests of at most 100, each one signed", async () => {
+        const router = await startMockRouter();
+        try {
+            const keys = Array.from({ length: 250 }, (_, i) => cidOf(`key ${i}`));
+            const announcer = testAnnouncer({ routerUrls: [router.url], keys: async () => keys });
+            announcer.start();
+            announcer.notifyChange();
+            await waitUntil(() => router.puts.length >= 3);
+            announcer.stop();
+            const sent = router.puts.map((put) => put.body.Providers[0]!.Payload.Keys);
+            expect(sent.map((k) => k.length)).toEqual([100, 100, 50]);
+            expect(sent.flat()).toEqual(keys);
+            for (const put of router.puts) expect(put.verification).toEqual({ valid: true });
+        } finally {
+            await router.stop();
+        }
+    });
+
+    it("announces public and DNS addrs only, when there are any", async () => {
+        const router = await startMockRouter();
+        try {
+            const libp2p = fakeLibp2p([
+                `${PUBLIC_ADDR}/p2p/${PEER.peerId}`,
+                DNS_ADDR,
+                "/ip4/127.0.0.1/tcp/4001",
+                "/ip4/192.168.1.2/tcp/4001",
+                "/ip4/100.64.0.2/tcp/4001",
+                "/ip6/fd00::1/tcp/4001"
+            ]);
+            const announcer = testAnnouncer({ routerUrls: [router.url], libp2p });
+            announcer.start();
+            announcer.notifyChange();
+            await waitUntil(() => router.puts.length >= 1);
+            announcer.stop();
+            expect(router.puts[0]!.body.Providers[0]!.Payload.Addrs).toEqual([PUBLIC_ADDR, DNS_ADDR]);
+        } finally {
+            await router.stop();
+        }
+    });
+
+    it("announces again after a stop and a new start (the last topic left, then one joined)", async () => {
+        const router = await startMockRouter();
+        try {
+            const onError = vi.fn();
+            const announcer = testAnnouncer({ routerUrls: [router.url], onError });
+            announcer.start();
+            announcer.notifyChange();
+            await waitUntil(() => router.puts.length >= 1);
+            announcer.stop();
+            announcer.start();
+            announcer.notifyChange();
+            await waitUntil(() => router.puts.length >= 2);
+            announcer.stop();
+            expect(onError).not.toHaveBeenCalled();
+        } finally {
+            await router.stop();
         }
     });
 
@@ -468,7 +456,7 @@ describe("signed provider records (IPIP-0526, as pkc-http-router verifies them)"
         try {
             // The body the announcer used to send, replayed verbatim.
             const unsigned = JSON.stringify({
-                Providers: [{ Schema: "peer", Payload: { ID: PEER.peerId, Addrs: [PUBLIC_ADDR], Keys: ["bafyCriteria"] } }]
+                Providers: [{ Schema: "peer", Payload: { ID: PEER.peerId, Addrs: [PUBLIC_ADDR], Keys: [cidOf("bafyCriteria")] } }]
             });
             const res = await fetch(`${router.url.replace(/\/+$/, "")}/routing/v1/providers`, {
                 method: "PUT",
@@ -477,40 +465,40 @@ describe("signed provider records (IPIP-0526, as pkc-http-router verifies them)"
             });
             expect(res.status).toBe(403);
             expect(router.puts[0]!.verification.reason).toBe("missing_signature");
-            // A signed record missing only the timestamp is refused too — hence the stamp above.
-            const noTimestamp = await signedProvidersBody(
-                { peerId: PEER.peerId, addrs: [PUBLIC_ADDR], keys: ["bafyCriteria"], timestamp: Number.NaN },
-                PEER
-            );
-            expect(verifyProvidersBody(noTimestamp).reason).toBe("missing_timestamp");
         } finally {
             await router.stop();
         }
     });
 
-    it("a record signed by another key is refused: the verifying key comes from Payload.ID", async () => {
-        const impostor = createTestPeer();
-        const body = await signedProvidersBody(
-            { peerId: PEER.peerId, addrs: [PUBLIC_ADDR], keys: ["bafyCriteria"], timestamp: Date.now() },
-            impostor
-        );
-        expect(verifyProvidersBody(body).reason).toBe("invalid_signature");
+    it("a record naming another peer is refused: the verifying key comes from Payload.ID", async () => {
+        const router = await startMockRouter();
+        try {
+            const announcer = testAnnouncer({ routerUrls: [router.url] });
+            announcer.start();
+            announcer.notifyChange();
+            await waitUntil(() => router.puts.length >= 1);
+            announcer.stop();
+            const forged = router.puts[0]!.raw.replace(PEER.peerId, createTestPeer().peerId);
+            expect(verifyProvidersBody(forged).reason).toBe("invalid_signature");
+        } finally {
+            await router.stop();
+        }
     });
 
     it("finds the signing key where libp2p keeps it, and refuses to announce without one", () => {
-        const signer = { sign: (data: Uint8Array) => PEER.sign(data) };
+        const { privateKey } = createTestPeer();
         const base = fakeLibp2p();
         // The running node's key lives on the component registry...
-        expect(requireAnnounceSigner(base)).toBe(base.components!.privateKey);
+        expect(requireAnnounceKey(base)).toBe(base.components!.privateKey);
         // ...and a host that surfaces it directly is honoured without reaching into internals.
         // (Both keys are *omitted* rather than set to `undefined`: under
         // `exactOptionalPropertyTypes` an explicit undefined is not the same as an absent
         // property, and the announcer probes for absence.)
         const { components: _components, privateKey: _privateKey, ...keyless } = base;
-        expect(requireAnnounceSigner({ ...keyless, privateKey: signer })).toBe(signer);
+        expect(requireAnnounceKey({ ...keyless, privateKey })).toBe(privateKey);
         // A node that can sign for nothing can only produce records every router rejects, so the
         // announcer refuses at construction instead of announcing hourly into a 403.
-        expect(() => requireAnnounceSigner(keyless)).toThrow(MissingPrivateKeyError);
+        expect(() => requireAnnounceKey(keyless)).toThrow(MissingPrivateKeyError);
         expect(() => testAnnouncer({ routerUrls: ["https://router.invalid"], libp2p: keyless })).toThrow(
             MissingPrivateKeyError
         );
@@ -591,7 +579,7 @@ describe("end-to-end against the production router's cleanAddrs semantics", () =
                     `/ip4/172.31.0.1/tcp/4001/p2p/${PEER.peerId}`,
                     `/ip6/fd00::1/tcp/4001/p2p/${PEER.peerId}`
                 ]),
-                keys: async () => ["bafyCriteria", "bafyRoot"]
+                keys: async () => [cidOf("bafyCriteria"), cidOf("bafyRoot")]
             });
             announcer.start();
             announcer.notifyChange();
@@ -601,13 +589,13 @@ describe("end-to-end against the production router's cleanAddrs semantics", () =
             const record = router.records[0]!;
             // The stored record carries the request's ACTUAL source IP where the sentinel stood...
             expect(record.sourceIp).not.toBe("");
-            expect(record.addrs).toEqual([`/ip4/${record.sourceIp}/tcp/4001/p2p/${PEER.peerId}`]);
+            expect(record.addrs).toEqual([`/ip4/${record.sourceIp}/tcp/4001`]);
             // ...the cross-family /ip6/:: sentinel was dropped by the router (the PUT came over v4)...
             expect(record.addrs.join()).not.toContain("::");
             // ...and nothing unspecified leaked into what the router stores.
             expect(record.addrs.some((a) => a.includes("0.0.0.0"))).toBe(false);
             expect(record.id).toBe(PEER.peerId);
-            expect(record.keys).toEqual(["bafyCriteria", "bafyRoot"]);
+            expect(record.keys).toEqual([cidOf("bafyCriteria"), cidOf("bafyRoot")]);
         } finally {
             await router.stop();
         }
@@ -628,7 +616,7 @@ describe("end-to-end against the production router's cleanAddrs semantics", () =
             announcer.stop();
 
             const record = router.records[0]!;
-            expect(record.addrs).toEqual([`/ip4/${record.sourceIp}/tcp/4001/p2p/${PEER.peerId}`]);
+            expect(record.addrs).toEqual([`/ip4/${record.sourceIp}/tcp/4001`]);
             expect(record.addrs.some((a) => a.includes("0.0.0.0"))).toBe(false);
         } finally {
             await router.stop();
@@ -643,7 +631,7 @@ describe("makeAnnouncer (browser stub)", () => {
             const announcer = makeBrowserAnnouncer({
                 routerUrls: [router.url],
                 libp2p: fakeLibp2p(),
-                keys: async () => ["bafyCriteria"],
+                keys: async () => [cidOf("bafyCriteria")],
                 debounceMs: 1,
                 intervalMs: 5
             });

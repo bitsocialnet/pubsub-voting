@@ -53,6 +53,8 @@
   "dependencies": {
     "@ipld/dag-cbor": "10.0.2",
     "@libp2p/interface": "3.4.0",
+    "@libp2p/logger": "6.2.17",
+    "@pkcprotocol/delegated-routing-v1-http-api-client": "9.0.3-pkc.1",
     "@pkcprotocol/pkc-logger": "0.3.1",
     "better-sqlite3": "12.9.0",
     "helia": "7.1.16",
@@ -69,8 +71,8 @@
     "@commitlint/cli": "21.2.3",
     "@commitlint/config-conventional": "21.2.3",
     "@helia/bitswap": "4.0.20",
-    "@helia/delegated-routing-v1-http-api-client": "9.0.2",
     "@helia/libp2p": "2.1.5",
+    "@libp2p/crypto": "5.2.0",
     "@libp2p/fetch": "4.1.17",
     "@libp2p/gossipsub": "17.2.1",
     "@libp2p/identify": "4.1.18",

@@ -5,7 +5,7 @@ import { yamux } from "@chainsafe/libp2p-yamux";
 import { identify } from "@libp2p/identify";
 import { gossipsub } from "@libp2p/gossipsub";
 import { fetch as fetchService } from "@libp2p/fetch";
-import { delegatedRoutingV1HttpApiClientContentRouting } from "@helia/delegated-routing-v1-http-api-client";
+import { delegatedRoutingV1HttpApiClientContentRouting } from "@pkcprotocol/delegated-routing-v1-http-api-client";
 import { createHeliaLight, type Helia } from "helia";
 import { withLibp2pLight } from "@helia/libp2p";
 import { withBitswap } from "@helia/bitswap";
