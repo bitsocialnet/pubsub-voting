@@ -3300,6 +3300,77 @@ describe("makeHeadReader (voter-wide gating-chain head coalescer)", () => {
 type TopicValidator = (peer: PeerId, message: { topic: string; data: Uint8Array }) => Promise<unknown>;
 
 describe("publisher verification states", () => {
+    it.each(["interrupted", "recovered"])("protects a pending restore from an incoming checkpoint (%s)", async (state) => {
+        const { mkdtempSync } = await import("node:fs");
+        const { tmpdir } = await import("node:os");
+        const { join } = await import("node:path");
+        const dataPath = mkdtempSync(join(tmpdir(), "pubsub-voting-restore-"));
+        const criteria = bizCriteria();
+        vi.useFakeTimers();
+        try {
+            // A's verified vote is the only durable copy. A second wallet B is online.
+            const source = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+            const a = await (await source.createContestVote({ criteria, votes: VOTE, signer: realSigner() })).publish();
+            await vi.advanceTimersByTimeAsync(0);
+            expect((await source.createContest({ criteria })).checksFor(a.cid)?.chainVerified).toBe(true);
+            await source.destroy();
+            const peer = new PubsubVoter({ dataPath: false, helia: fakeHelia(), chains: stubChains() });
+            const signer = realSigner(SECOND_TEST_PRIVATE_KEY);
+            const b = await (await peer.createContestVote({ criteria, votes: OTHER_VOTE, signer })).publish();
+            await vi.advanceTimersByTimeAsync(0);
+            const cp = await encodeCheckpoint([b.bundle]);
+            await peer.destroy();
+
+            // Stall the first blockstore write during A's restore. No backlog exists yet.
+            const { helia, blocks, validators } = checkpointHelia();
+            let release!: () => void;
+            const pending = new Promise<void>((resolve) => (release = resolve));
+            const put = vi.spyOn(helia.blockstore, "put").mockImplementationOnce(async () => {
+                await pending;
+                throw new Error("temporary blockstore failure");
+            });
+            const voter = new PubsubVoter({ dataPath, helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria });
+            const errors: unknown[] = [];
+            contest.on("error", (e) => errors.push(e));
+            const joining = contest.update();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(put.mock.calls[0]?.[0].toString()).toBe(a.cid.toString());
+
+            // The live subscription is already active. Deliver a peer's ordinary checkpoint.
+            for (const block of cp.blocks) blocks.set(block.cid.toString(), block.bytes);
+            const record = { version: ROOT_RECORD_VERSION, root: cp.root, count: 1, sizeBytes: 300 };
+            const from = { toString: () => "peer" } as PeerId;
+            await validators.get(contest.topic)!(from, { topic: contest.topic, data: encodeRootMessage(record) });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.checksFor(b.cid)?.chainVerified).toBe(true);
+            // Fire the debounce before the transient failure puts A in the retry backlog.
+            await vi.advanceTimersByTimeAsync(10_000);
+            release();
+            await joining;
+            expect(errors.filter((e) => e instanceof SnapshotError && e.failure === "restore-incomplete")).toHaveLength(1);
+            if (state === "recovered") {
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect(contest.checksFor(a.cid)?.chainVerified).toBe(true);
+            }
+            await voter.destroy();
+
+            // Until retry succeeds, the old blob is the only complete snapshot we have.
+            const reader = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+            try {
+                const restored = await reader.createContest({ criteria });
+                await restored.update();
+                expect(restored.tally?.ranking.map((row) => row.community.publicKey).sort()).toEqual(
+                    state === "recovered" ? [VALID_KEY, OTHER_KEY].sort() : [VALID_KEY]
+                );
+            } finally {
+                await reader.destroy();
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     /** A Helia whose blockstore is a real map, so a peer's checkpoint blocks can be made readable. */
     function checkpointHelia(): { helia: HeliaInstance; blocks: Map<string, Uint8Array>; validators: Map<string, TopicValidator> } {
         const blocks = new Map<string, Uint8Array>();

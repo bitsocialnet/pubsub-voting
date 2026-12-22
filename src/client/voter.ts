@@ -1283,6 +1283,8 @@ class ContestEngine {
      * the good blob with the partial one — the loss the retry exists to prevent (issue #45).
      */
     #restoreBacklog: readonly VotesBundle[] = [];
+    /** The initial restore is still discovering which bundles need a retry. */
+    #restoringSnapshot = false;
     /** The armed restore-retry timer; cleared by `leave()`. */
     #restoreTimer: ReturnType<typeof setTimeout> | undefined;
     /** Consecutive restore retries, driving the backoff (reset by a complete restore). */
@@ -1982,13 +1984,18 @@ class ContestEngine {
         // heartbeat it broadcasts there.
         this.#deps.onTopicJoined();
         this.#armHeartbeat();
-        // Reload our own persisted checkpoint BEFORE any network activity, and awaited — so a
+        // Reload our own persisted checkpoint before the cold-start pull, and await it so a
         // seeder restarting with no other peer online serves its restored state immediately
         // (the initial tally after `update()` already carries it), and the cold-start pull
         // below compares peers' roots against the restored root instead of an empty one.
         // No snapshot ⇒ no cost (one store miss); a non-empty one costs one head read (the
         // bucket-admissibility check), consistent with the state-present rule below.
-        await this.#restoreSnapshot();
+        this.#restoringSnapshot = true;
+        try {
+            await this.#restoreSnapshot();
+        } finally {
+            this.#restoringSnapshot = false;
+        }
         // Cold-start / reconnect pull: ask connected topic peers for their root records and
         // chase any divergence. Fire-and-forget — joining must not block on slow peers, and
         // live gossip plus the heartbeat converge regardless; this only shortens the gap.
@@ -2387,6 +2394,13 @@ class ContestEngine {
      * outlives the join.
      */
     async #writeSnapshot({ retry = true }: { retry?: boolean } = {}): Promise<void> {
+        // Live gossip is already active during restore. Its timer can fire before the
+        // first restored bundle has checks or a backlog entry. Keep the write armed
+        // until we know whether this view is complete.
+        if (this.#restoringSnapshot) {
+            if (retry) this.#scheduleSnapshotWrite();
+            return;
+        }
         if (this.#hasUnsettledChecks() || this.#restoreBacklog.length > 0) return;
         try {
             await this.rootRecord(); // (re-)encode so the cache reflects the current winner-set
@@ -2414,7 +2428,7 @@ class ContestEngine {
     }
 
     /**
-     * Reload this node's own persisted checkpoint at `join()`, before any network activity: the
+     * Reload this node's own persisted checkpoint at `join()`, before the cold-start pull: the
      * fix for the seeder-restart vote loss (issue #14). The blob is decoded through the SAME
      * pipeline as a chased remote checkpoint — block CIDs re-derived (a corrupted block
      * self-invalidates), `decodeCheckpoint` re-derives the chunk index against the root, each
