@@ -1076,6 +1076,40 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         }
     });
 
+    it("a new join can recover while the preceding restore retry is still waiting for a head (#70)", async () => {
+        const dataPath = await tempDataPath();
+        await persistOneVote(dataPath);
+        const { chains, fail } = flakyHeadChains();
+        const voter = new PubsubVoter({ dataPath, helia: fakeHelia(), chains });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        let release!: () => void;
+        const held = new Promise<bigint>((resolve) => (release = () => resolve(1n)));
+        vi.useFakeTimers();
+        try {
+            await contest.update(); // first read fails and schedules a retry
+            fail(false);
+            const head = vi.spyOn(chains({ chainId: contest.criteria.bucketChainId })!, "getBlockNumber").mockReturnValueOnce(held);
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(head).toHaveBeenCalledOnce();
+            await contest.stop();
+            const joined = vi.fn();
+            const failed = vi.fn();
+            void contest.update().then(joined, failed);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(failed).not.toHaveBeenCalled();
+            expect(joined).toHaveBeenCalledOnce();
+            expect(contest.tally?.ranking[0]?.weight).toBe(1n);
+            release();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.tally?.ranking[0]?.weight).toBe(1n);
+        } finally {
+            release();
+            vi.useRealTimers();
+            await voter.destroy();
+        }
+    });
+
+
     it("drops the check state of bundles the join-time prune removes (no orphan left to block writes)", async () => {
         // A snapshot older than the expiry window: `verifyOffline` is deliberately expiry-blind
         // (verify/bundle.ts), so the restore admits its bundles and the join-time prune drops them
@@ -3087,6 +3121,80 @@ describe("checkpoint snapshot restore admissibility", () => {
         };
         return () => client as unknown as ChainClient;
     };
+
+    it.each(["armed", "reading"])("flushes verified state without a fresh head on leave (#70, timer %s)", async (timer) => {
+        const dataPath = await tempDataPath();
+        const criteria = bizCriteria();
+        const chains = chainsAt(43200n);
+        const voter = new PubsubVoter({ dataPath, helia: fakeHelia(), chains });
+        const vote = await voter.createContestVote({ criteria, votes: VOTE, signer: realSigner() });
+        let release!: () => void;
+        const held = new Promise<bigint>((resolve) => (release = () => resolve(43200n)));
+        vi.useFakeTimers();
+        try {
+            await vote.publish();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(vote.publishingState).toBe("verified-locally");
+            const head = vi.spyOn(chains({ chainId: criteria.bucketChainId })!, "getBlockNumber").mockReturnValue(held);
+            // Age the last sample past one heartbeat without firing the debounce.
+            vi.setSystemTime(Date.now() + 700_000);
+            if (timer === "reading") {
+                await vi.advanceTimersByTimeAsync(10_000);
+                expect(head).toHaveBeenCalledOnce();
+            }
+            const closed = vi.fn();
+            const closing = voter.destroy().then(closed);
+            try {
+                await vi.advanceTimersByTimeAsync(0);
+                expect(closed).toHaveBeenCalledOnce();
+            } finally {
+                release();
+                await closing;
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+        const next = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: chainsAt(43200n) });
+        const contest = await next.createContest({ criteria });
+        await contest.update();
+        expect(contest.tally?.ranking[0]?.weight).toBe(1n);
+        await next.destroy();
+    });
+
+    it("destroy interrupts a custom transport's pending restore head without losing the snapshot (#70)", async () => {
+        const dataPath = await tempDataPath();
+        const criteria = bizCriteria();
+        const first = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: chainsAt(43200n) });
+        const vote = await first.createContestVote({ criteria, votes: VOTE, signer: realSigner() });
+        await vote.publish();
+        await vi.waitFor(() => expect(vote.publishingState).toBe("verified-locally"));
+        await first.destroy();
+
+        const { createPublicClient, custom } = await import("viem");
+        let release!: (head: string) => void;
+        const held = new Promise<string>((resolve) => (release = resolve));
+        const request = vi.fn((_args: { method: string }) => held);
+        const client = createPublicClient({ transport: custom({ request }), cacheTime: 0 });
+        const second = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: () => client });
+        const reading = await second.createContest({ criteria });
+        const failed = vi.fn();
+        void reading.update().catch(failed);
+        await vi.waitFor(() => expect(request.mock.calls[0]?.[0].method).toBe("eth_blockNumber"));
+        const closed = vi.fn();
+        const closing = second.destroy().then(closed);
+        try {
+            await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+            expect(failed).toHaveBeenCalledWith(expect.any(VoterDestroyedError));
+        } finally {
+            release("0xa8c0");
+            await closing;
+        }
+        const third = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: chainsAt(43200n) });
+        const restored = await third.createContest({ criteria });
+        await restored.update();
+        expect(restored.tally?.ranking[0]?.weight).toBe(1n);
+        await third.destroy();
+    });
 
     it("skips a restored bundle dated past our own chain head (transiently unevaluable, not admitted blind)", async () => {
         const dataPath = await tempDataPath();

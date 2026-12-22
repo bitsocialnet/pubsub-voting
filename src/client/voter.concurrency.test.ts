@@ -203,6 +203,129 @@ describe("join/leave transitions never interleave", () => {
     });
 });
 
+describe("teardown during a join head read (#70)", () => {
+    async function stoppedVoter(two = false) {
+        const node = recordingHelia();
+        const chains = stubChains();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains });
+        const criteria = bizCriteria();
+        const other = { ...criteria, contestId: "second" };
+        const contest = await voter.createContest({ criteria });
+        const sibling = await voter.createContest({ criteria: other });
+        for (const target of two ? [criteria, other] : [criteria]) {
+            await (await voter.createContestVote({ criteria: target, votes: VOTE, signer: fakeSigner() })).publish();
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        await voter.stop();
+        let release!: (value: bigint) => void;
+        const held = new Promise<bigint>((resolve) => (release = resolve));
+        const head = vi.spyOn(chains({ chainId: criteria.bucketChainId })!, "getBlockNumber").mockReturnValueOnce(held);
+        return { voter, node, contest, sibling, head, release };
+    }
+
+    it.each(["stop", "destroy"] as const)("%s leaves without waiting for the provider", async (action) => {
+        vi.useFakeTimers();
+        try {
+            const { voter, node, contest, head, release } = await stoppedVoter();
+            const result = vi.fn();
+            void contest.update().then(() => result("joined"), result);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(head).toHaveBeenCalledTimes(1);
+            expect(result).not.toHaveBeenCalled();
+            expect(node.topicValidators.has(contest.topic)).toBe(true);
+
+            const left = vi.fn();
+            void voter[action]().then(left);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(left).toHaveBeenCalledOnce();
+            expect(node.topicValidators.size).toBe(0);
+            expect(node.responderRegistered()).toBe(false);
+            expect(result).toHaveBeenCalledWith(action === "destroy" ? expect.any(VoterDestroyedError) : expect.objectContaining({ name: "AbortError" }));
+            if (action === "stop") {
+                // The next join can make a fresh request even before the old one returns.
+                const updated = vi.fn();
+                contest.on("update", updated);
+                void contest.update();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(updated).toHaveBeenCalledOnce();
+                release(43200n * 100n); // stale response would expire the live vote
+                await vi.advanceTimersByTimeAsync(0);
+                expect(updated).toHaveBeenCalledOnce();
+                expect(contest.tally?.ranking[0]?.weight).toBe(1n);
+                expect((await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord()).count).toBe(1);
+                await voter.destroy();
+            } else {
+                release(43200n);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(node.topicValidators.size).toBe(0);
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("a queued rejoin keeps its listeners when stop interrupts the preceding head", async () => {
+        vi.useFakeTimers();
+        try {
+            const { voter, node, contest, head, release } = await stoppedVoter();
+            const updated = vi.fn();
+            contest.on("update", updated);
+            const failed = vi.fn();
+            void contest.update().catch(failed);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            const done = vi.fn();
+            void Promise.all([contest.stop(), contest.update()]).then(done);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(done).toHaveBeenCalledOnce();
+            expect(failed).toHaveBeenCalledOnce();
+            expect(updated).toHaveBeenCalledOnce();
+            expect(node.topicValidators.has(contest.topic)).toBe(true);
+            release(43200n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("stopping one contest preserves a sibling's slow join on the shared read", async () => {
+        vi.useFakeTimers();
+        try {
+            const { voter, node, contest, sibling, head, release } = await stoppedVoter(true);
+            const result = vi.fn();
+            void contest.update().catch(result);
+            const joined = vi.fn();
+            void sibling.update().then(joined);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledTimes(1);
+            expect(node.topicValidators.size).toBe(2);
+            const left = vi.fn();
+            void contest.stop().then(left);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(left).toHaveBeenCalledOnce();
+            expect(result).toHaveBeenCalledOnce();
+            expect(node.topicValidators.has(contest.topic)).toBe(false);
+            expect(node.topicValidators.has(sibling.topic)).toBe(true);
+            expect(node.responderRegistered()).toBe(true);
+            expect(joined).not.toHaveBeenCalled();
+            // The host can answer a new call even while the sibling waits for the original one.
+            const rejoined = vi.fn();
+            void contest.update().then(rejoined);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(rejoined).toHaveBeenCalledOnce();
+            expect(joined).not.toHaveBeenCalled();
+            release(43200n);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(joined).toHaveBeenCalledOnce();
+            expect(sibling.tally?.ranking[0]?.weight).toBe(1n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+
 describe("a publish never reports a broadcast that did not happen", () => {
     it("destroy() while the wallet is signing rejects the publish with VoterDestroyedError", async () => {
         const node = recordingHelia();

@@ -840,20 +840,39 @@ export function makeHeadReader(): HeadReader {
             const sample = lastSettled.get(chain);
             if (sample !== undefined && Date.now() - sample.at <= opts.maxAgeMs) return Promise.resolve(sample.head);
         }
-        const existing = inFlight.get(chain);
-        if (existing !== undefined) return existing; // a read is already in flight — share it
-        const head = chain.getBlockNumber();
-        inFlight.set(chain, head);
-        // Clear the slot the instant the read settles (fulfilled OR rejected), but only if it is
-        // still ours — a defensive guard, though nothing replaces an entry before it settles.
-        const clear = (): void => {
-            if (inFlight.get(chain) === head) inFlight.delete(chain);
-        };
-        head.then((value) => {
-            lastSettled.set(chain, { head: value, at: Date.now() });
-            clear();
-        }, clear);
-        return head;
+        let head = inFlight.get(chain);
+        if (head === undefined) {
+            const started = chain.getBlockNumber();
+            head = started;
+            inFlight.set(chain, started);
+            // A stopped join can retire its request before it settles. A late result
+            // owns neither the next request's slot nor the heartbeat's last sample.
+            started.then(
+                (value) => {
+                    if (inFlight.get(chain) !== started) return;
+                    lastSettled.set(chain, { head: value, at: Date.now() });
+                    inFlight.delete(chain);
+                },
+                () => {
+                    if (inFlight.get(chain) === started) inFlight.delete(chain);
+                }
+            );
+        }
+        const signal = opts?.signal;
+        if (!signal) return head;
+        // Retire the slot for future calls, but never cancel another contest's wait
+        // or the provider's request. The host may itself coalesce the next call.
+        const pending = head;
+        return new Promise<bigint>((resolve, reject) => {
+            const cancel = (): void => {
+                if (inFlight.get(chain) === pending) inFlight.delete(chain);
+                reject(signal.reason);
+            };
+            pending.then(resolve, reject).then(() => signal.removeEventListener("abort", cancel));
+            // For a join already queued when stop ran, preserve an immediate RPC failure.
+            if (signal.aborted) queueMicrotask(cancel);
+            else signal.addEventListener("abort", cancel, { once: true });
+        });
     };
 }
 
@@ -861,7 +880,7 @@ export function makeHeadReader(): HeadReader {
  * The voter-wide head reader: coalesces concurrent reads per chain, and — only when a caller
  * passes `maxAgeMs` — serves the last settled sample while it is no older than that.
  */
-export type HeadReader = (chain: ChainClient, opts?: { maxAgeMs?: number }) => Promise<bigint>;
+export type HeadReader = (chain: ChainClient, opts?: { maxAgeMs?: number; signal?: AbortSignal }) => Promise<bigint>;
 
 /**
  * How long the root-record batcher holds a peer's first request open, waiting for its siblings.
@@ -1202,6 +1221,11 @@ class ContestEngine {
      * true mid-leave returned early and the leave then unsubscribed the view that just joined.
      */
     #transition: Promise<void> = Promise.resolve();
+    // Rotate at leave *request* time. Every join ahead of that leave sees the old
+    // signal, and an update queued immediately afterwards sees the new one.
+    #joins = new AbortController();
+    /** The current transport keeps its original signal until its leave finishes. */
+    #activeJoin = this.#joins.signal;
     /**
      * True while a leave runs. It keeps {@link #transport} (and `#joined`) until its snapshot flush
      * and the unsubscribe are done, so {@link broadcastBundle} reads this to refuse a vote whose
@@ -1272,6 +1296,8 @@ class ContestEngine {
     #peerRoots = new Map<string, string>();
     /** The armed heartbeat timer (jittered; see {@link #armHeartbeat}), cleared by `leave()`. */
     #heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+    /** A cancelled timer or one waiting for the chain still owes the leave flush a snapshot. */
+    #snapshotDue = false;
     /** The armed (debounced) snapshot-write timer; flushed by `leave()`. See {@link #writeSnapshot}. */
     #snapshotTimer: ReturnType<typeof setTimeout> | undefined;
     /** Consecutive failed snapshot writes in the current run (see {@link SNAPSHOT_WRITE_ATTEMPTS}). */
@@ -1606,8 +1632,9 @@ class ContestEngine {
      * Measured on the production 5chan cold start: 252 head-read requests → 66 actual `getBlockNumber`
      * (−74%). This is an RPC-load / churn reduction, not a first-tally latency win (see the commit).
      */
-    async #refreshBucket(opts?: { maxAgeMs?: number }): Promise<number> {
+    async #refreshBucket(opts?: { maxAgeMs?: number; signal?: AbortSignal }): Promise<number> {
         const head = await this.#deps.readHead(this.#ruleChain, opts);
+        opts?.signal?.throwIfAborted();
         this.#currentBucketCache = this.#bucketMath.bucketForBlock(Number(head));
         // A bounded-age sample may be minutes old; only a genuine read renews the 1 s memo.
         if (opts?.maxAgeMs === undefined) this.#headReadMs = Date.now();
@@ -1638,11 +1665,11 @@ class ContestEngine {
     #headReadMs = 0;
 
     /** The current gating-chain head bucket, memoized for {@link HEAD_BUCKET_TTL_MS}. */
-    async #nowBucket(): Promise<number> {
+    async #nowBucket(signal?: AbortSignal): Promise<number> {
         if (this.#headReadMs !== 0 && Date.now() - this.#headReadMs < HEAD_BUCKET_TTL_MS) {
             return this.#currentBucketCache;
         }
-        return this.#refreshBucket();
+        return this.#refreshBucket(signal ? { signal } : undefined);
     }
 
     /**
@@ -1651,10 +1678,10 @@ class ContestEngine {
      * `blockNumber`) is transiently not-yet-evaluable, so the gate `ignore`s it (no penalty,
      * uncached) until our head advances.
      */
-    async #isEvaluableNow(bundle: VotesBundle): Promise<boolean> {
+    async #isEvaluableNow(bundle: VotesBundle, signal?: AbortSignal): Promise<boolean> {
         const sampleBucket = this.#bucketMath.bucketForBlock(bundle.blockNumber);
         if (sampleBucket <= this.#currentBucketCache) return true;
-        return sampleBucket <= (await this.#nowBucket());
+        return sampleBucket <= (await this.#nowBucket(signal));
     }
 
     /**
@@ -1861,11 +1888,21 @@ class ContestEngine {
         return run;
     }
 
+    get joinSignal(): AbortSignal {
+        return this.#joins.signal;
+    }
+
     join(): Promise<void> {
-        return this.#serialize(() => this.#join());
+        const signal = this.joinSignal;
+        return this.#serialize(async () => {
+            await this.#join(signal);
+            signal.throwIfAborted();
+        });
     }
 
     leave(): Promise<void> {
+        this.#joins.abort(this.#destroyed ? new VoterDestroyedError() : new DOMException("Contest stopped during join", "AbortError"));
+        this.#joins = new AbortController();
         return this.#serialize(async () => {
             this.#leaving = true;
             try {
@@ -1876,9 +1913,10 @@ class ContestEngine {
         });
     }
 
-    async #join(): Promise<void> {
+    async #join(signal: AbortSignal): Promise<void> {
         if (this.#destroyed) throw new VoterDestroyedError();
         if (this.#joined) return;
+        this.#activeJoin = signal;
         // A host may have collected this stopped contest's old checkpoint blocks.
         // Re-encode/re-store them before serving the cached root on a re-join.
         this.#checkpointDirty = true;
@@ -1992,13 +2030,13 @@ class ContestEngine {
         // Cold-start / reconnect pull: ask connected topic peers for their root records and
         // chase any divergence. Fire-and-forget — joining must not block on slow peers, and
         // live gossip plus the heartbeat converge regardless; this only shortens the gap.
-        void this.#coldStart().catch(() => {});
+        if (!signal.aborted) void this.#coldStart().catch(() => {});
         // If a re-join left state behind (or the snapshot restore just reloaded some), refresh
         // the bucket and prune the decayed nodes. Gated on non-empty state so an empty join
         // stays network-free (no getBlockNumber read), preserving the "zero chain reads for a
         // constant-weight tally" property.
         if (this.#crdt.nodeCount() > 0) {
-            await this.#refreshBucket();
+            await this.#refreshBucket({ signal });
             await this.#pruneDecayed();
         }
     }
@@ -2184,6 +2222,10 @@ class ContestEngine {
         if (this.#snapshotTimer !== undefined) {
             clearTimeout(this.#snapshotTimer);
             this.#snapshotTimer = undefined;
+            this.#snapshotDue = true;
+        }
+        if (this.#snapshotDue) {
+            this.#snapshotDue = false;
             await this.#writeSnapshot({ retry: false });
         }
         // Drop the restore backlog with its timer: a re-join re-reads the blob (still on disk,
@@ -2389,7 +2431,23 @@ class ContestEngine {
     async #writeSnapshot({ retry = true }: { retry?: boolean } = {}): Promise<void> {
         if (this.#hasUnsettledChecks() || this.#restoreBacklog.length > 0) return;
         try {
-            await this.rootRecord(); // (re-)encode so the cache reflects the current winner-set
+            // Refresh expiry as usual on the timer. If interrupted here, leave takes
+            // over and saves the last known verified winners. Restore checks expiry
+            // again. Neither a flush nor an interrupted timer waits for the provider.
+            if (retry && this.#crdt.nodeCount() > 0) {
+                const signal = this.#activeJoin;
+                this.#snapshotDue = true;
+                try {
+                    await this.#refreshBucket({ maxAgeMs: HEARTBEAT_INTERVAL_MS, signal });
+                } catch (error) {
+                    if (signal.aborted) return;
+                    throw error;
+                } finally {
+                    if (!signal.aborted) this.#snapshotDue = false;
+                }
+                if (signal.aborted) return;
+            }
+            await this.#encodeCheckpoint(this.#currentBucketCache);
             // Read record + blocks from the cache as one unit: a state change racing the encode
             // above can only leave a NEWER consistent pair here, never a torn one.
             const cached = this.#rootRecordCache;
@@ -2478,13 +2536,15 @@ class ContestEngine {
      *     dropping them silently is how a restart's ballots disappeared with the blob intact.
      */
     async #admitRestored(winners: readonly VotesBundle[]): Promise<void> {
+        const signal = this.#activeJoin;
+        const wasIncomplete = this.#restoreBacklog.length > 0;
         const pending: PendingBundle[] = [];
         const backlog: VotesBundle[] = [];
         for (const bundle of winners) {
             try {
                 const cid = await bundleCidForBytes(encodeBundle(bundle));
                 if (this.#checks.has(cid.toString())) continue; // already admitted (a re-join)
-                if (!(await this.#isEvaluableNow(bundle))) {
+                if (signal.aborted || !(await this.#isEvaluableNow(bundle, signal))) {
                     backlog.push(bundle); // our head is behind the ballot: retry, do not forget it
                     continue;
                 }
@@ -2498,12 +2558,16 @@ class ContestEngine {
                 backlog.push(bundle);
             }
         }
-        const wasIncomplete = this.#restoreBacklog.length > 0;
+        // Always enqueue checks already recorded, so a later join can resume them.
+        // An interrupted retry already has a backlog. It must not replace a later
+        // join's backlog or arm another retry after the topic has been left.
+        if (pending.length > 0) this.#background.enqueue(pending);
+        if (signal.aborted && wasIncomplete) return;
         this.#restoreBacklog = backlog;
-        if (pending.length > 0) {
-            this.#background.enqueue(pending);
-            this.#onStateChanged();
-        }
+        if (pending.length > 0) this.#onStateChanged();
+        // Initial restore runs inside the join. Publish the backlog before letting
+        // leave flush, so it never replaces the saved votes with a partial view.
+        if (backlog.length > 0) signal.throwIfAborted();
         if (backlog.length === 0) {
             // The backlog just drained: re-arm the write it was suppressing, so the now-complete
             // view reaches disk even if the retry admitted nothing new (a re-join that raced us).
@@ -2560,6 +2624,10 @@ class ContestEngine {
         // In steady state this costs no chain read — the heartbeat keeps the sample fresh — and
         // an empty contest never reads at all.
         const bucket = this.#crdt.nodeCount() > 0 ? await this.#refreshBucket({ maxAgeMs: HEARTBEAT_INTERVAL_MS }) : this.#currentBucketCache;
+        return this.#encodeCheckpoint(bucket);
+    }
+
+    async #encodeCheckpoint(bucket: number): Promise<CheckpointEncode> {
         const cached = this.#rootRecordCache;
         if (!this.#checkpointDirty && cached !== undefined && cached.bucket === bucket) return cached;
         // Serve only fully verified bundles: a provisional admit must not propagate through our
@@ -2911,9 +2979,12 @@ class ContestView implements Contest {
         this.#engine.addUpdateListener(this.#onEngineUpdate);
         this.#engine.addErrorListener(this.#onEngineError);
         this.#subscribed = true;
+        const signal = this.#engine.joinSignal;
         try {
             await this.#engine.join();
         } catch (error) {
+            // stop() detached this view already. A queued rejoin owns its own listeners.
+            if (signal.aborted) throw error;
             // A failed join leaves no subscription behind (a retry must be able to re-arm).
             this.#engine.removeUpdateListener(this.#onEngineUpdate);
             this.#engine.removeErrorListener(this.#onEngineError);
