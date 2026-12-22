@@ -3,6 +3,7 @@ import type { PeerId } from "@libp2p/interface";
 import { PubsubVoter, type PublishingState } from "./voter.js";
 import { VoterDestroyedError } from "../errors.js";
 import { bundleCidForBytes, encodeBundle } from "../crdt/codec.js";
+import * as crdt from "../crdt/crdt.js";
 import { encodeRootMessage, type RootRecord } from "../transport/messages.js";
 import type { ChainClient, ChainClientFactory } from "../chain/types.js";
 import type { VoteSigner } from "../signer/types.js";
@@ -303,6 +304,40 @@ describe("teardown during a join head read (#70)", () => {
             release(43200n);
             await voter.destroy();
         } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("stop during the final join prune cancels the update and queued publish", async () => {
+        vi.useFakeTimers();
+        const make = vi.spyOn(crdt, "makeVoteCrdt");
+        try {
+            const { voter, contest, release } = await stoppedVoter();
+            const created = make.mock.results[0];
+            if (created?.type !== "return") throw new Error("expected the first contest's CRDT");
+            const state = created.value;
+            const prune = state.prune.bind(state);
+            let stopped: Promise<void> | undefined;
+            vi.spyOn(state, "prune").mockImplementationOnce(async (bucket) => {
+                const removed = await prune(bucket);
+                stopped = contest.stop();
+                return removed;
+            });
+            const signer = fakeSigner(WALLET_B);
+            const sign = vi.spyOn(signer, "signBallot");
+            const ballot = await voter.createContestVote({ criteria: contest.criteria, votes: OTHER_VOTE, signer });
+            const outcomes = Promise.allSettled([contest.update(), ballot.publish()]);
+            await vi.advanceTimersByTimeAsync(0);
+            release(43200n);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(stopped).toBeDefined();
+            await stopped;
+            expect(sign).not.toHaveBeenCalled();
+            const cancelled = { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) };
+            expect(await outcomes).toEqual([cancelled, cancelled]);
+            await voter.destroy();
+        } finally {
+            make.mockRestore();
             vi.useRealTimers();
         }
     });

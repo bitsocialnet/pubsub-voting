@@ -2041,6 +2041,8 @@ class ContestEngine {
         if (this.#crdt.nodeCount() > 0) {
             await this.#refreshBucket({ signal });
             await this.#pruneDecayed();
+            // Stop can run during pruning, before queued joins may rely on readiness.
+            signal.throwIfAborted();
         }
         this.#joinReady = true;
     }
