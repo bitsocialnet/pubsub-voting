@@ -139,7 +139,106 @@ function tieReadChains(): { chains: ChainClientFactory; fail: (on: boolean) => v
     };
 }
 
+describe("a heartbeat belongs to the join that armed it", () => {
+    const interval = 600_000;
+
+    it.each(["stop", "destroy", "rejoin"])("does not send a root still encoding at %s", async (transition) => {
+        vi.useFakeTimers();
+        const random = vi.spyOn(Math, "random").mockReturnValue(0.5); // no heartbeat jitter
+        try {
+            const node = recordingHelia();
+            const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            await contest.update();
+            const put = node.parkNextPut();
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(put.parked()).toBe(true);
+
+            if (transition === "destroy") await voter.destroy();
+            else await contest.stop();
+            if (transition === "rejoin") await contest.update();
+            put.release();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(node.broadcasts).toEqual([]);
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(node.broadcasts).toEqual(transition === "rejoin" ? [contest.topic] : []);
+            if (transition !== "destroy") await voter.destroy();
+        } finally {
+            random.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it("a publish settling after rejoin does not arm a second heartbeat", async () => {
+        vi.useFakeTimers();
+        const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+        try {
+            let release!: () => void;
+            const pending = new Promise<void>((resolve) => (release = resolve));
+            const node = recordingHelia(async () => {
+                await pending;
+                return {};
+            });
+            const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            await contest.update();
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(node.broadcasts).toEqual([contest.topic]);
+
+            await contest.stop();
+            await contest.update();
+            release();
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(node.broadcasts).toEqual([contest.topic, contest.topic]);
+            await voter.destroy();
+        } finally {
+            random.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+});
+
 describe("join/leave transitions never interleave", () => {
+    it("concurrent updates both wait for the initial tally", async () => {
+        const node = recordingHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        const updated = vi.fn();
+        contest.on("update", updated);
+        const first = contest.update();
+        await contest.update();
+        expect(contest.tally).toBeDefined();
+        await first;
+        expect(updated).toHaveBeenCalledTimes(1);
+        await voter.destroy();
+    });
+
+    it("a rejected join reports the failure to both callers and leaves a queued rejoin subscribed", async () => {
+        const node = recordingHelia();
+        const chains = stubChains();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains });
+        const criteria = bizCriteria();
+        const contest = await voter.createContest({ criteria });
+        // A nonempty contest reads the head on rejoin. Only the first such read fails.
+        const sent = await (await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() })).publish();
+        await vi.waitFor(() => expect(contest.checksFor(sent.cid)?.chainVerified).toBe(true));
+        await voter.stop();
+        const error = new Error("head unavailable");
+        vi.spyOn(chains({ chainId: criteria.bucketChainId })!, "getBlockNumber").mockRejectedValueOnce(error);
+
+        const updated = vi.fn();
+        contest.on("update", updated);
+        const results = await Promise.allSettled([contest.update(), contest.update(), contest.stop(), contest.update()]);
+
+        expect(results[0]).toEqual({ status: "rejected", reason: error });
+        expect.soft(results[1]).toEqual(results[0]);
+        expect(results[2]?.status).toBe("fulfilled");
+        expect(results[3]?.status).toBe("fulfilled");
+        expect(node.topicValidators.has(contest.topic)).toBe(true);
+        expect(updated).toHaveBeenCalledTimes(1);
+        await voter.destroy();
+    });
+
     it("stop() then update() without awaiting the stop leaves the contest joined with a live transport", async () => {
         const node = recordingHelia();
         const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
@@ -414,6 +513,30 @@ describe("teardown during a join head read (#70)", () => {
 });
 
 describe("a publish never reports a broadcast that did not happen", () => {
+    it("a wallet answering after stop and rejoin cannot publish through the new transport", async () => {
+        const node = recordingHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        const prompt = promptSigner();
+        const ballot = await voter.createContestVote({ criteria: bizCriteria(), votes: VOTE, signer: prompt.signer });
+        const publishing = ballot.publish();
+        await vi.waitFor(() => expect(prompt.prompting()).toBe(true));
+
+        await contest.stop();
+        await contest.update();
+        prompt.release();
+
+        await expect(publishing).rejects.toThrow(/not broadcast/);
+        expect(ballot.publishingState).toBe("failed");
+        expect(node.broadcasts).toEqual([]);
+        expect((await contest.getTally()).ranking).toEqual([]);
+
+        // The same ballot can still be sent by an explicit new publish.
+        expect((await ballot.publish()).recipientCount).toBe(1);
+        expect(node.broadcasts).toEqual([contest.topic]);
+        await voter.destroy();
+    });
+
     it("destroy() while the wallet is signing rejects the publish with VoterDestroyedError", async () => {
         const node = recordingHelia();
         const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
@@ -707,6 +830,37 @@ describe("a failed broadcast takes the vote back out of the local state", () => 
             expect((await contest.getTally()).ranking).toHaveLength(1);
             await voter.destroy();
         }
+    });
+
+    it("keeps the sent vote when a tally prunes during admission of a failed withdrawal", async () => {
+        const head = { blockNumber: 43200n };
+        let publishes = 0;
+        const node = recordingHelia(async () => {
+            if (++publishes === 2) throw new Error("NoPeersSubscribedToTopic");
+            return {};
+        });
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains(head) });
+        const criteria = bizCriteria();
+        const contest = await voter.createContest({ criteria });
+        const signer = fakeSigner();
+        const original = await (await voter.createContestVote({ criteria, votes: VOTE, signer })).publish();
+        await vi.waitFor(() => expect(contest.checksFor(original.cid)?.chainVerified).toBe(true));
+
+        head.blockNumber += 43200n;
+        const withdrawal = await voter.createContestVote({ criteria, votes: [], signer });
+        const put = node.parkNextPut();
+        const publishing = withdrawal.publish();
+        await vi.waitFor(() => expect(put.parked()).toBe(true));
+        put.release();
+        // Let the blockstore put finish. The tally's head read then resumes between the
+        // CRDT adding the withdrawal and signVote recording its pending checks.
+        await Promise.resolve();
+        const reading = contest.getTally();
+        await expect(publishing).rejects.toThrow("NoPeersSubscribedToTopic");
+        await reading;
+        expect((await contest.getTally()).ranking.map((row) => row.community.publicKey)).toEqual([VALID_KEY]);
+        expect(contest.checksFor(original.cid)?.chainVerified).toBe(true);
+        await voter.destroy();
     });
 
     it("a failed re-vote leaves the wallet's earlier vote in place, even once the re-vote had settled", async () => {

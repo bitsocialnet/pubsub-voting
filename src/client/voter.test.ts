@@ -927,6 +927,59 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         await voterB.destroy();
     });
 
+    it.each(["pending", "failed"] as const)("persists both votes on restart despite a %s checkpoint encode for a peer", async (state) => {
+        const dataPath = await tempDataPath();
+        const helia = fakeHelia();
+        const voter = new PubsubVoter({ dataPath, helia, chains: stubChains() });
+        const criteria = bizCriteria();
+        const contest = await voter.createContest({ criteria });
+        const rootRecord = () => (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+        vi.useFakeTimers();
+        try {
+            // Cache one winner, then settle a second in the same bucket.
+            const publish = async (signer: VoteSigner) => {
+                const { cid } = await (await voter.createContestVote({ criteria, votes: VOTE, signer })).publish();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(contest.checksFor(cid)?.chainVerified).toBe(true);
+            };
+            await publish(realSigner());
+            expect((await rootRecord()).count).toBe(1);
+            await publish(realSigner(SECOND_TEST_PRIVATE_KEY));
+
+            // A peer requests the new checkpoint. Its first put is still pending or has
+            // failed when the snapshot timer fires. The old cache must stay invalid.
+            let release!: () => void;
+            const hold = new Promise<void>((resolve) => (release = resolve));
+            const put = vi.spyOn(helia.blockstore, "put").mockImplementationOnce(async (cid) => {
+                if (state === "failed") throw new Error("transient put failure");
+                await hold;
+                return cid;
+            });
+            const request = rootRecord();
+            if (state === "failed") await expect(request).rejects.toThrow("transient put failure");
+            else {
+                await vi.advanceTimersByTimeAsync(0);
+                expect(put).toHaveBeenCalled();
+            }
+            await vi.advanceTimersByTimeAsync(10_000);
+            release();
+            if (state === "pending") expect((await request).count).toBe(2);
+        } finally {
+            vi.useRealTimers();
+            await voter.destroy();
+        }
+
+        // Start with an empty blockstore and no peers. Only the persisted snapshot remains.
+        const reader = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+        try {
+            const restored = await reader.createContest({ criteria });
+            await restored.update();
+            expect(restored.tally?.ranking[0]?.weight).toBe(2n);
+        } finally {
+            await reader.destroy();
+        }
+    });
+
     it("discards a corrupt snapshot blob and joins empty (the pre-persistence behavior)", async () => {
         const dataPath = await tempDataPath();
         const { makeStorage } = await import("../storage/node.js");
@@ -3445,6 +3498,77 @@ describe("makeHeadReader (voter-wide gating-chain head coalescer)", () => {
 type TopicValidator = (peer: PeerId, message: { topic: string; data: Uint8Array }) => Promise<unknown>;
 
 describe("publisher verification states", () => {
+    it.each(["interrupted", "recovered"])("protects a pending restore from an incoming checkpoint (%s)", async (state) => {
+        const { mkdtempSync } = await import("node:fs");
+        const { tmpdir } = await import("node:os");
+        const { join } = await import("node:path");
+        const dataPath = mkdtempSync(join(tmpdir(), "pubsub-voting-restore-"));
+        const criteria = bizCriteria();
+        vi.useFakeTimers();
+        try {
+            // A's verified vote is the only durable copy. A second wallet B is online.
+            const source = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+            const a = await (await source.createContestVote({ criteria, votes: VOTE, signer: realSigner() })).publish();
+            await vi.advanceTimersByTimeAsync(0);
+            expect((await source.createContest({ criteria })).checksFor(a.cid)?.chainVerified).toBe(true);
+            await source.destroy();
+            const peer = new PubsubVoter({ dataPath: false, helia: fakeHelia(), chains: stubChains() });
+            const signer = realSigner(SECOND_TEST_PRIVATE_KEY);
+            const b = await (await peer.createContestVote({ criteria, votes: OTHER_VOTE, signer })).publish();
+            await vi.advanceTimersByTimeAsync(0);
+            const cp = await encodeCheckpoint([b.bundle]);
+            await peer.destroy();
+
+            // Stall the first blockstore write during A's restore. No backlog exists yet.
+            const { helia, blocks, validators } = checkpointHelia();
+            let release!: () => void;
+            const pending = new Promise<void>((resolve) => (release = resolve));
+            const put = vi.spyOn(helia.blockstore, "put").mockImplementationOnce(async () => {
+                await pending;
+                throw new Error("temporary blockstore failure");
+            });
+            const voter = new PubsubVoter({ dataPath, helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria });
+            const errors: unknown[] = [];
+            contest.on("error", (e) => errors.push(e));
+            const joining = contest.update();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(put.mock.calls[0]?.[0].toString()).toBe(a.cid.toString());
+
+            // The live subscription is already active. Deliver a peer's ordinary checkpoint.
+            for (const block of cp.blocks) blocks.set(block.cid.toString(), block.bytes);
+            const record = { version: ROOT_RECORD_VERSION, root: cp.root, count: 1, sizeBytes: 300 };
+            const from = { toString: () => "peer" } as PeerId;
+            await validators.get(contest.topic)!(from, { topic: contest.topic, data: encodeRootMessage(record) });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.checksFor(b.cid)?.chainVerified).toBe(true);
+            // Fire the debounce before the transient failure puts A in the retry backlog.
+            await vi.advanceTimersByTimeAsync(10_000);
+            release();
+            await joining;
+            expect(errors.filter((e) => e instanceof SnapshotError && e.failure === "restore-incomplete")).toHaveLength(1);
+            if (state === "recovered") {
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect(contest.checksFor(a.cid)?.chainVerified).toBe(true);
+            }
+            await voter.destroy();
+
+            // Until retry succeeds, the old blob is the only complete snapshot we have.
+            const reader = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+            try {
+                const restored = await reader.createContest({ criteria });
+                await restored.update();
+                expect(restored.tally?.ranking.map((row) => row.community.publicKey).sort()).toEqual(
+                    state === "recovered" ? [VALID_KEY, OTHER_KEY].sort() : [VALID_KEY]
+                );
+            } finally {
+                await reader.destroy();
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     /** A Helia whose blockstore is a real map, so a peer's checkpoint blocks can be made readable. */
     function checkpointHelia(): { helia: HeliaInstance; blocks: Map<string, Uint8Array>; validators: Map<string, TopicValidator> } {
         const blocks = new Map<string, Uint8Array>();
@@ -3634,6 +3758,107 @@ describe("publisher verification states", () => {
         expect(vote.publishingState).toBe("verified-by-peer");
         await contest.stop();
         vi.useRealTimers();
+    });
+
+    it.each(["accept", "evict"] as const)("reports the shared verdict to both ballots with the same CID (%s)", async (outcome) => {
+        vi.useFakeTimers();
+        const { chains, release } = gatedChainsAt(() => 43200n);
+        const voter = new PubsubVoter({
+            dataPath: false,
+            helia: fakeHelia(),
+            chains: outcome === "accept" ? chains : stubChains({ balance: 0n })
+        });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            // A listener on one ballot must not break delivery to its sibling.
+            const listenerError = new Error("first listener failed");
+            const report = vi.fn();
+            contest.on("error", report);
+            await contest.update();
+            first.on("publishingstatechange", (state) => {
+                if (state === "verified-locally") throw listenerError;
+            });
+            const errors: unknown[] = [];
+            first.on("error", (error) => {
+                errors.push(error);
+                throw listenerError;
+            });
+            second.on("error", (error) => errors.push(error));
+            const { cid } = await first.publish();
+            expect((await second.publish()).cid.equals(cid)).toBe(true);
+            expect(first.publishingState).toBe("published");
+            release();
+            await vi.advanceTimersByTimeAsync(outcome === "accept" ? 0 : GATE_GRACE_MS + GATE_RETRY_MS * 2);
+            expect(contest.checksFor(cid)?.chainVerified).toBe(outcome === "accept" ? true : undefined);
+            const state = outcome === "accept" ? "verified-locally" : "failed";
+            expect([first.publishingState, second.publishingState]).toEqual([state, state]);
+            expect(report).toHaveBeenCalledWith(listenerError);
+            expect(errors.filter((error) => error instanceof VoteEvictedError)).toHaveLength(outcome === "accept" ? 0 : 2);
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("reports the first peer checkpoint to both ballots with the same CID", async () => {
+        vi.useFakeTimers();
+        const { helia, validators } = checkpointHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia, chains: stubChains() });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const { cid } = await first.publish();
+            expect((await second.publish()).cid.equals(cid)).toBe(true);
+            await vi.advanceTimersByTimeAsync(0);
+            first.on("publishingstatechange", (state) => {
+                if (state === "verified-by-peer") throw new Error("peer listener failed");
+            });
+            const record = await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+            await validators.get(contest.topic)!({ toString: () => "peer" } as PeerId, {
+                topic: contest.topic,
+                data: encodeRootMessage(record)
+            });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.checkpointPeersFor(cid)).toEqual(["peer"]);
+            expect([first.publishingState, second.publishingState]).toEqual(["verified-by-peer", "verified-by-peer"]);
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it.each(["same", "different"])("a failed retry keeps contest eviction feedback without a second ballot error (%s object)", async (owner) => {
+        vi.useFakeTimers();
+        const helia = fakeHelia();
+        const pubsub = helia.libp2p.services.pubsub as PubsubService;
+        const voter = new PubsubVoter({ dataPath: false, helia, chains: stubChains({ balance: 0n }) });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const contestError = vi.fn();
+            contest.on("error", contestError);
+            await contest.update();
+            const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = owner === "same" ? first : await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const secondError = vi.fn();
+            second.on("error", secondError);
+            await first.publish();
+            vi.spyOn(pubsub, "publish").mockRejectedValueOnce(new Error("NoPeersSubscribedToTopic"));
+            await expect(second.publish()).rejects.toThrow("NoPeersSubscribedToTopic");
+            await vi.advanceTimersByTimeAsync(GATE_GRACE_MS + GATE_RETRY_MS * 2);
+            expect(first.publishingState).toBe("failed");
+            expect(secondError).toHaveBeenCalledTimes(1);
+            expect(contestError).toHaveBeenCalledTimes(1);
+            expect(contestError).toHaveBeenCalledWith(expect.any(VoteEvictedError));
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
     });
 
     it("does not fail a re-publish when the attempt it superseded is evicted", async () => {

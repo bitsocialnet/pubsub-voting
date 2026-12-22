@@ -1188,6 +1188,19 @@ interface CheckpointEncode {
     cids: ReadonlySet<string>;
 }
 
+/** One publication's callbacks. Different ballots can sign the very same bundle. */
+interface PublishCallbacks {
+    owner: ContestVote;
+    onEvicted: (error: VoteEvictedError) => void;
+    onVerified: () => void;
+    onCheckpointedByPeer: () => void;
+}
+
+interface PendingPublication {
+    bundle: VotesBundle;
+    callbacks: PublishCallbacks;
+}
+
 /**
  * One contest's engine: joins the topic behind the validate-before-forward gate, keeps the CRDT in
  * sync (live gossip + cold-start + chase + heartbeat), computes the tally, and signs/broadcasts this
@@ -1229,7 +1242,7 @@ class ContestEngine {
     #joinReady = false;
     /**
      * True while a leave runs. It keeps {@link #transport} (and `#joined`) until its snapshot flush
-     * and the unsubscribe are done, so {@link broadcastBundle} reads this to refuse a vote whose
+     * and the unsubscribe are done, so {@link #broadcastBundle} reads this to refuse a vote whose
      * wallet answered after a `stop()`/`destroy()` had already begun taking the topic down, and
      * {@link #scheduleSnapshotWrite} to arm no write that would fire after the leave.
      */
@@ -1310,6 +1323,8 @@ class ContestEngine {
      * the good blob with the partial one — the loss the retry exists to prevent (issue #45).
      */
     #restoreBacklog: readonly VotesBundle[] = [];
+    /** The initial restore is still discovering which bundles need a retry. */
+    #restoringSnapshot = false;
     /** The armed restore-retry timer; cleared by `leave()`. */
     #restoreTimer: ReturnType<typeof setTimeout> | undefined;
     /** Consecutive restore retries, driving the backoff (reset by a complete restore). */
@@ -1349,7 +1364,9 @@ class ContestEngine {
             store,
             bucketMath: this.#bucketMath,
             voteExpiryBuckets: criteria.voteExpiryBuckets,
-            isProvisional: (cid) => this.#isPending(cid) || this.#unsent.has(cid.toString())
+            // An add or merge can expose a winner to a concurrent prune before its caller
+            // records the checks. That gap must still protect the verified predecessor.
+            isProvisional: (cid) => !this.#isFullyVerified(cid) || this.#unsent.has(cid.toString())
         });
 
         // One memo per gate leaf (rules/cache.ts), each shared between the inline forward-gate
@@ -1452,25 +1469,13 @@ class ContestEngine {
      */
     readonly #checks = new Map<string, BundleChecks>();
     /**
-     * This wallet's own published bundles still awaiting their deferred checks, keyed by CID
-     * string — the bundles whose background EVICTION must be reported instead of silent (see
-     * {@link #evictBundle} / `VoteEvictedError`; remote evictions are normal operation). An
-     * entry is dropped once its checks settle, on evict (after reporting), and on expiry prune.
+     * Each ballot awaiting a verdict for this CID. A re-publish on one object replaces
+     * its earlier callbacks, but a second ballot with identical bytes has its own state.
+     * Peer evidence can arrive before or after the local verdict, so the two groups of
+     * listeners retire independently. Eviction and pruning clear both.
      */
-    readonly #ownPublishes = new Map<string, VotesBundle>();
-    /** Per-own-CID eviction callbacks: the publishing `ContestVote` registers one at sign time. */
-    readonly #ownEvictionCbs = new Map<string, (error: VoteEvictedError) => void>();
-    /**
-     * Per-own-CID verification callbacks — the positive counterpart of {@link #ownEvictionCbs},
-     * registered by the publishing `ContestVote` at sign time and fired once every deferred check
-     * on that bundle has settled clean.
-     */
-    readonly #ownVerifiedCbs = new Map<string, (cid: CID) => void>();
-    /**
-     * Per-own-CID first-peer-checkpoint callbacks. Fires once — the state it drives has no
-     * degrees, and a second peer holding the vote is not a new fact about the publish.
-     */
-    readonly #ownCheckpointCbs = new Map<string, (cid: CID) => void>();
+    readonly #ownPublishes = new Map<string, { bundle: VotesBundle; ballots: Map<ContestVote, PendingPublication> }>();
+    readonly #ownCheckpointCbs = new Map<string, Map<ContestVote, () => void>>();
     /**
      * Every bundle CID this wallet published that is still in the working set. Unlike
      * {@link #ownPublishes} — which exists only to report an eviction and is dropped the moment
@@ -1537,16 +1542,23 @@ class ContestEngine {
         );
     }
 
-    /** Admitted but at least one deferred network check unsettled (the CRDT's prune shield). */
-    #isPending(cid: CID): boolean {
-        const checks = this.#checks.get(cid.toString());
-        return checks !== undefined && (!checks.chainVerified || checks.nameResolved === false);
-    }
-
     /** Every deferred check settled — the bundle may be served in our checkpoint. */
     #isFullyVerified(cid: CID): boolean {
         const checks = this.#checks.get(cid.toString());
         return checks !== undefined && checks.chainVerified && checks.nameResolved !== false;
+    }
+
+    /** One ballot's host listener must not interrupt another ballot's verdict. */
+    #notifyBallot(notify: () => void): void {
+        try {
+            notify();
+        } catch (error) {
+            try {
+                this.#emitError(error);
+            } catch {
+                // The contest's own error listener threw too. Keep delivering to the other ballots.
+            }
+        }
     }
 
     /** A background check confirmed: flip the flag, re-encode the checkpoint, recount the tally. */
@@ -1554,13 +1566,14 @@ class ContestEngine {
         const checks = this.#checks.get(cid.toString());
         if (!checks) return; // evicted or pruned while its check was in flight
         checks[key] = true;
-        // A fully settled own publish can no longer be evicted — its verdict is terminal — so
-        // its eviction-reporting entries are done (see #ownPublishes). Tell the publishing
-        // ContestVote first: this is the positive verdict it has no other way to hear.
+        // Retire the local callbacks before notifying each ballot of the shared verdict.
         if (this.#isFullyVerified(cid)) {
             const key = cid.toString();
-            this.#ownVerifiedCbs.get(key)?.(cid);
-            this.#dropOwnTracking(key);
+            const pending = this.#ownPublishes.get(key);
+            this.#ownPublishes.delete(key);
+            if (pending) {
+                for (const { callbacks } of pending.ballots.values()) this.#notifyBallot(callbacks.onVerified);
+            }
         }
         this.#onStateChanged();
     }
@@ -1576,24 +1589,19 @@ class ContestEngine {
         this.#crdt.remove(cid);
         const key = cid.toString();
         this.#checks.delete(key);
-        this.#ownCids.delete(key);
-        this.#ownCheckpointPeers.delete(key);
-        const own = this.#ownPublishes.get(key);
-        if (own) {
-            const error = new VoteEvictedError(own, verdict);
-            const notifyVote = this.#ownEvictionCbs.get(key);
-            this.#forgetOwnBundle(key);
-            notifyVote?.(error);
+        const pending = this.#ownPublishes.get(key);
+        this.#forgetOwnBundle(key);
+        // Each publication's error names its own bundle. The contest observes one eviction.
+        if (pending) {
+            // A failed same-ballot retry can detach the last listener while the original
+            // send remains live. The contest still needs the original bundle's eviction.
+            const error = new VoteEvictedError(pending.bundle, verdict);
+            for (const { bundle, callbacks } of pending.ballots.values()) {
+                this.#notifyBallot(() => callbacks.onEvicted(bundle === pending.bundle ? error : new VoteEvictedError(bundle, verdict)));
+            }
             this.#emitError(error);
         }
         this.#onStateChanged();
-    }
-
-    /** Forget an own publish's eviction-reporting entries (settled, evicted, or expired). */
-    #dropOwnTracking(key: string): void {
-        this.#ownPublishes.delete(key);
-        this.#ownEvictionCbs.delete(key);
-        this.#ownVerifiedCbs.delete(key);
     }
 
     /**
@@ -1603,7 +1611,7 @@ class ContestEngine {
      * that is verified and live (see {@link #ownCids}).
      */
     #forgetOwnBundle(key: string): void {
-        this.#dropOwnTracking(key);
+        this.#ownPublishes.delete(key);
         this.#ownCheckpointCbs.delete(key);
         this.#ownCids.delete(key);
         this.#ownCheckpointPeers.delete(key);
@@ -2023,13 +2031,18 @@ class ContestEngine {
         // heartbeat it broadcasts there.
         this.#deps.onTopicJoined();
         this.#armHeartbeat();
-        // Reload our own persisted checkpoint BEFORE any network activity, and awaited — so a
+        // Reload our own persisted checkpoint before the cold-start pull, and await it so a
         // seeder restarting with no other peer online serves its restored state immediately
         // (the initial tally after `update()` already carries it), and the cold-start pull
         // below compares peers' roots against the restored root instead of an empty one.
         // No snapshot ⇒ no cost (one store miss); a non-empty one costs one head read (the
         // bucket-admissibility check), consistent with the state-present rule below.
-        await this.#restoreSnapshot();
+        this.#restoringSnapshot = true;
+        try {
+            await this.#restoreSnapshot();
+        } finally {
+            this.#restoringSnapshot = false;
+        }
         // Cold-start / reconnect pull: ask connected topic peers for their root records and
         // chase any divergence. Fire-and-forget — joining must not block on slow peers, and
         // live gossip plus the heartbeat converge regardless; this only shortens the gap.
@@ -2287,19 +2300,14 @@ class ContestEngine {
      * reads at), add it to the CRDT, and return the bundle plus its encoded block bytes for
      * broadcast with the wallet the caller hands it (identity is the ballot's, see
      * {@link VoteClient.createContestVote}). `namesSettled` carries the {@link preflightNames}
-     * outcome (default false: name checks still owed to the background verifier); `onEvicted` is
+     * outcome (false: name checks still owed to the background verifier); `onEvicted` is
      * told if a deferred check later evicts THIS bundle — registered here, before the background
      * verifier can possibly settle, so the report cannot be missed.
      */
     async signVote(
         votes: Vote[],
         signer: VoteSigner,
-        opts: {
-            namesSettled?: boolean;
-            onEvicted?: (error: VoteEvictedError) => void;
-            onVerified?: (cid: CID) => void;
-            onCheckpointedByPeer?: (cid: CID) => void;
-        } = {}
+        opts: PublishCallbacks & { namesSettled: boolean }
     ): Promise<{ bundle: VotesBundle; encoded: Uint8Array; cid: CID }> {
         const head = await this.#ruleChain.getBlockNumber();
         const bucket = this.#bucketMath.bucketForBlock(Number(head));
@@ -2314,23 +2322,34 @@ class ContestEngine {
         const encoded = encodeBundle(bundle);
         // Read before #recordChecks below: was this exact bundle admitted before this call? If
         // another publish of these bytes is still in flight, this one shares its rollback.
-        const inFlight = this.#unsent.get(cid.toString());
+        const key = cid.toString();
+        const inFlight = this.#unsent.get(key);
         if (inFlight !== undefined) inFlight.add(encoded);
-        else if (!this.#checks.has(cid.toString())) this.#unsent.set(cid.toString(), new Set([encoded]));
+        else if (!this.#checks.has(key)) this.#unsent.set(key, new Set([encoded]));
         // Own bundles take the same deferred path as a chased checkpoint's: admitted
         // provisionally, then confirmed (or evicted) by the background gate read — so an
         // ineligible wallet's local tally does not silently disagree with the network's, and
         // our checkpoint never serves a vote we have not verified (even our own). A name the
         // preflight already resolved is recorded settled, so it renders verified immediately.
-        this.#recordChecks(cid, bundle, false, opts.namesSettled ?? false);
-        this.#ownPublishes.set(cid.toString(), bundle);
-        this.#ownCids.add(cid.toString());
-        if (opts.onEvicted) this.#ownEvictionCbs.set(cid.toString(), opts.onEvicted);
-        if (opts.onVerified) this.#ownVerifiedCbs.set(cid.toString(), opts.onVerified);
-        if (opts.onCheckpointedByPeer) this.#ownCheckpointCbs.set(cid.toString(), opts.onCheckpointedByPeer);
+        this.#recordChecks(cid, bundle, false, opts.namesSettled);
+        this.#ownCids.add(key);
+        const pending = this.#ownPublishes.get(key) ?? { bundle, ballots: new Map<ContestVote, PendingPublication>() };
+        pending.ballots.set(opts.owner, { bundle, callbacks: opts });
+        this.#ownPublishes.set(key, pending);
+        if (!this.#ownCheckpointPeers.has(key)) {
+            const peers = this.#ownCheckpointCbs.get(key) ?? new Map<ContestVote, () => void>();
+            peers.set(opts.owner, opts.onCheckpointedByPeer);
+            this.#ownCheckpointCbs.set(key, peers);
+        }
         this.#background.enqueue([{ cid, bundle }]);
         this.#onStateChanged();
         return { bundle, encoded, cid };
+    }
+
+    /** Bind the send before signing. A wallet prompt can outlast a stop and a whole new join. */
+    prepareBroadcast(): (cid: CID, encoded: Uint8Array) => Promise<{ recipientCount: number }> {
+        const transport = this.#transport;
+        return (cid, encoded) => this.#broadcastBundle(cid, encoded, transport);
     }
 
     /**
@@ -2341,10 +2360,9 @@ class ContestEngine {
      * while the leave still flushes, the transport is up but the topic is being left, and sending
      * then would broadcast after teardown began (after `destroy()`, a terminal voter).
      */
-    async broadcastBundle(cid: CID, encoded: Uint8Array): Promise<{ recipientCount: number }> {
+    async #broadcastBundle(cid: CID, encoded: Uint8Array, transport: VoteTransport | undefined): Promise<{ recipientCount: number }> {
         if (this.#destroyed) throw new VoterDestroyedError();
-        const transport = this.#transport;
-        if (transport === undefined || this.#leaving) {
+        if (transport === undefined || transport !== this.#transport || this.#leaving) {
             throw new Error(
                 "This vote was signed but not broadcast: its contest left the topic (stop()) while the wallet " +
                     "was signing. Nothing reached the network; publish again to send it."
@@ -2364,8 +2382,13 @@ class ContestEngine {
      * deferred check settled, in the checkpoint served to every peer. A withdrawal of our own
      * unsent vote, not an eviction: no `VoteEvictedError`.
      */
-    retractUnsent(cid: CID, encoded: Uint8Array): void {
+    retractUnsent(cid: CID, encoded: Uint8Array, owner: ContestVote | undefined): void {
         const key = cid.toString();
+        // Another ballot can keep the admission alive. This failed send is done either way.
+        if (owner) {
+            this.#ownPublishes.get(key)?.ballots.delete(owner);
+            this.#ownCheckpointCbs.get(key)?.delete(owner);
+        }
         const inFlight = this.#unsent.get(key);
         if (inFlight === undefined || !inFlight.delete(encoded) || inFlight.size > 0) return;
         this.#unsent.delete(key);
@@ -2404,7 +2427,7 @@ class ContestEngine {
         this.#snapshotTimer = timer;
     }
 
-    /** Any admitted bundle with a deferred check still pending (same predicate as {@link #isPending}). */
+    /** Any admitted bundle with a deferred check still pending. */
     #hasUnsettledChecks(): boolean {
         for (const checks of this.#checks.values()) {
             if (!checks.chainVerified || checks.nameResolved === false) return true;
@@ -2435,6 +2458,13 @@ class ContestEngine {
      * outlives the join.
      */
     async #writeSnapshot({ retry = true }: { retry?: boolean } = {}): Promise<void> {
+        // Live gossip is already active during restore. Its timer can fire before the
+        // first restored bundle has checks or a backlog entry. Keep the write armed
+        // until we know whether this view is complete.
+        if (this.#restoringSnapshot) {
+            if (retry) this.#scheduleSnapshotWrite();
+            return;
+        }
         if (this.#hasUnsettledChecks() || this.#restoreBacklog.length > 0) return;
         try {
             // Refresh expiry as usual on the timer. If interrupted here, leave takes
@@ -2478,7 +2508,7 @@ class ContestEngine {
     }
 
     /**
-     * Reload this node's own persisted checkpoint at `join()`, before any network activity: the
+     * Reload this node's own persisted checkpoint at `join()`, before the cold-start pull: the
      * fix for the seeder-restart vote loss (issue #14). The blob is decoded through the SAME
      * pipeline as a chased remote checkpoint — block CIDs re-derived (a corrupted block
      * self-invalidates), `decodeCheckpoint` re-derives the chunk index against the root, each
@@ -2635,7 +2665,10 @@ class ContestEngine {
 
     async #encodeCheckpoint(bucket: number): Promise<CheckpointEncode> {
         const cached = this.#rootRecordCache;
-        if (!this.#checkpointDirty && cached !== undefined && cached.bucket === bucket) return cached;
+        // Starting an encode consumes the dirty flag before its block writes. While those
+        // writes are pending or after one fails, the previous cache is still stale. A peer
+        // request or snapshot flush must re-encode instead of reusing it.
+        if (!this.#checkpointDirty && this.#cachedEncode === this.#encodesStarted && cached?.bucket === bucket) return cached;
         // Serve only fully verified bundles: a provisional admit must not propagate through our
         // checkpoint, and the eligibility-filtered LWW reduction falls back to a wallet's newest
         // VERIFIED bundle when its newest overall is still pending (see crdt/types.ts). Nor an own
@@ -2831,8 +2864,11 @@ class ContestEngine {
                 peers.add(peerId);
                 added = true;
                 if (first) {
-                    this.#ownCheckpointCbs.get(key)?.(CID.parse(key));
+                    const waiting = this.#ownCheckpointCbs.get(key);
                     this.#ownCheckpointCbs.delete(key);
+                    if (waiting) {
+                        for (const notify of waiting.values()) this.#notifyBallot(notify);
+                    }
                 }
             }
         }
@@ -2896,10 +2932,11 @@ class ContestEngine {
     #armHeartbeat(): void {
         const delay = HEARTBEAT_INTERVAL_MS * (0.75 + Math.random() * 0.5);
         const timer = setTimeout(() => {
-            void this.#heartbeatTick()
+            void this.#heartbeatTick(timer)
                 .catch(() => {}) // transient publish/encode failure — next interval retries
                 .finally(() => {
-                    if (this.#heartbeatTimer !== undefined) this.#armHeartbeat();
+                    // A rejoin already armed its own timer while this tick was awaiting I/O.
+                    if (this.#heartbeatTimer === timer) this.#armHeartbeat();
                 });
         }, delay);
         // Don't hold a Node process open; no-op in the browser.
@@ -2907,7 +2944,7 @@ class ContestEngine {
         this.#heartbeatTimer = timer;
     }
 
-    async #heartbeatTick(): Promise<void> {
+    async #heartbeatTick(timer: ReturnType<typeof setTimeout>): Promise<void> {
         // Age the state out on the heartbeat cadence, not only on reads: a bundle can decay with
         // no message arriving, and until now nothing on a quiet node refreshed the bucket or ran
         // the prune, so decayed bundles stayed in memory, in the snapshot and in the served
@@ -2920,6 +2957,7 @@ class ContestEngine {
         if (this.#crdt.nodeCount() > 0) {
             try {
                 await this.#refreshBucket({ maxAgeMs: HEARTBEAT_INTERVAL_MS });
+                if (this.#heartbeatTimer !== timer) return;
                 pruned = await this.#pruneDecayed();
             } catch {
                 // A head-read outage must not stop the heartbeat; the next tick retries, and
@@ -2927,13 +2965,17 @@ class ContestEngine {
             }
             if (pruned > 0) this.#onStateChanged(); // re-encode, re-snapshot, re-announce, retally
         }
+        if (this.#heartbeatTimer !== timer) return;
         // A root heard (or published) this interval matched the OLD winner-set; a prune that
         // changed it is a change the topic has not carried yet, so it is not suppressible.
         const suppressed = pruned === 0 && (this.#heardMatchingRoot || this.#publishedRootThisInterval);
         this.#heardMatchingRoot = false;
         this.#publishedRootThisInterval = false;
         if (suppressed) return;
-        await this.#transport?.publishRootRecord(await this.rootRecord());
+        // Resolve the record before looking up the transport. A leave during the encode
+        // invalidates this tick even if the contest has already rejoined.
+        const record = await this.rootRecord();
+        if (this.#heartbeatTimer === timer) await this.#transport?.publishRootRecord(record);
     }
 }
 
@@ -2942,8 +2984,8 @@ class ContestView implements Contest {
     readonly #engine: ContestEngine;
     readonly #updateCbs: Array<() => void> = [];
     readonly #errorCbs: Array<(error: unknown) => void> = [];
-    /** True between `update()` and `stop()`: our engine listeners are registered. */
-    #subscribed = false;
+    /** Shared by concurrent callers until stop(). Also identifies who owns the engine listeners. */
+    #subscription: Promise<void> | undefined;
 
     readonly #onEngineUpdate = (): void => {
         for (const cb of [...this.#updateCbs]) cb();
@@ -2976,37 +3018,35 @@ class ContestView implements Contest {
         this.#engine.trackOwnBundle(cid);
     }
 
-    async update(): Promise<void> {
-        if (this.#subscribed) return;
+    update(): Promise<void> {
+        if (this.#subscription !== undefined) return this.#subscription;
         // Registered BEFORE the join, not after: the join restores this contest's persisted
         // snapshot, and every way that can go wrong (a blob discarded as corrupt, a restore an
         // RPC outage left incomplete — `SnapshotError`) is reported on the `error` event from
         // inside `join()`. Attaching afterwards made exactly those reports unobservable.
         this.#engine.addUpdateListener(this.#onEngineUpdate);
         this.#engine.addErrorListener(this.#onEngineError);
-        this.#subscribed = true;
-        const signal = this.#engine.joinSignal;
-        try {
-            await this.#engine.join();
-        } catch (error) {
-            // stop() detached this view already. A queued rejoin owns its own listeners.
-            if (signal.aborted) throw error;
-            // A failed join leaves no subscription behind (a retry must be able to re-arm).
-            this.#engine.removeUpdateListener(this.#onEngineUpdate);
-            this.#engine.removeErrorListener(this.#onEngineError);
-            this.#subscribed = false;
-            throw error;
-        }
-        // Populate `tally` and fire an initial `update` for the current state.
-        await this.#engine.refreshTallyNow();
+        const subscription = this.#engine.join().then(
+            () => this.#engine.refreshTallyNow(),
+            (error: unknown) => {
+                // stop() may already have detached us and a later update() registered the same
+                // callbacks for a new join. Only this subscription's own failure can undo it.
+                if (this.#subscription === subscription) this.#unsubscribe();
+                throw error;
+            }
+        );
+        this.#subscription = subscription;
+        return subscription;
+    }
+
+    #unsubscribe(): void {
+        this.#engine.removeUpdateListener(this.#onEngineUpdate);
+        this.#engine.removeErrorListener(this.#onEngineError);
+        this.#subscription = undefined;
     }
 
     async stop(): Promise<void> {
-        if (this.#subscribed) {
-            this.#engine.removeUpdateListener(this.#onEngineUpdate);
-            this.#engine.removeErrorListener(this.#onEngineError);
-            this.#subscribed = false;
-        }
+        if (this.#subscription !== undefined) this.#unsubscribe();
         await this.#engine.leave();
     }
 
@@ -3141,8 +3181,10 @@ class ContestVotePublication implements ContestVote {
             // the background verifier owns the deferred check).
             const namesSettled = await this.#engine.preflightNames(this.votes);
             await this.#engine.join();
+            const broadcast = this.#engine.prepareBroadcast();
             this.#setState("signing");
             const { bundle, encoded, cid } = await this.#engine.signVote([...this.votes], this.signer, {
+                owner: this,
                 namesSettled,
                 // The positive counterparts of `onEvicted`: our own deferred checks settling
                 // clean, then a peer serving the bundle back to us in its checkpoint. Both
@@ -3167,7 +3209,7 @@ class ContestVotePublication implements ContestVote {
             // Only from "signing": a deferred check can settle before this line runs (a cached
             // verdict needs no round trip), and "publishing" would walk that verdict backwards.
             if (this.#state === "signing") this.#setState("publishing");
-            const { recipientCount } = await this.#engine.broadcastBundle(cid, encoded);
+            const { recipientCount } = await broadcast(cid, encoded);
             unsent = undefined;
             // An eviction that landed mid-broadcast already failed this attempt; the outcome
             // still resolves (the bundle DID hit the wire) but the state stays "failed". A
@@ -3178,7 +3220,7 @@ class ContestVotePublication implements ContestVote {
         } catch (error) {
             // Signed and admitted, but never broadcast: a "failed" vote must not stay counted
             // here or, once verified, be served to peers (see ContestEngine.retractUnsent).
-            if (unsent !== undefined) this.#engine.retractUnsent(unsent.cid, unsent.encoded);
+            if (unsent !== undefined) this.#engine.retractUnsent(unsent.cid, unsent.encoded, this.#isCurrent(attempt) ? this : undefined);
             // Same scoping: two overlapping `publish()` calls are a misuse, but the loser's
             // rejection belongs to ITS caller (it is rethrown), not to the state machine a
             // later attempt now owns.
@@ -3508,7 +3550,7 @@ export class PubsubVoter implements VoteClient {
     }
 
     async stop(): Promise<void> {
-        // Reset each read view (detach its engine listeners, clear `#subscribed`) so it can
+        // Reset each read view (detach its engine listeners, clear `#subscription`) so it can
         // `update()` again — this is what keeps `stop()` reusable. Also leave every engine, which
         // covers those with no view (created via `createContestVote`); `leave()` is idempotent, so
         // double-leaving a view's engine is a no-op. Each real leave notifies `#onTopicLeft`, so the
