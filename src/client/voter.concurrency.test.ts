@@ -3,6 +3,9 @@ import type { PeerId } from "@libp2p/interface";
 import { PubsubVoter, type PublishingState } from "./voter.js";
 import { VoterDestroyedError } from "../errors.js";
 import { bundleCidForBytes, encodeBundle } from "../crdt/codec.js";
+import * as storage from "../storage/node.js";
+import { makeMemoryStorage } from "../storage/memory.js";
+import * as crdt from "../crdt/crdt.js";
 import { encodeRootMessage, type RootRecord } from "../transport/messages.js";
 import type { ChainClient, ChainClientFactory } from "../chain/types.js";
 import type { VoteSigner } from "../signer/types.js";
@@ -299,6 +302,297 @@ describe("join/leave transitions never interleave", () => {
         expect(node.responderRegistered()).toBe(false);
         expect(node.topicValidators.has(first.topic)).toBe(false);
         await voter.destroy();
+    });
+});
+
+describe("teardown during a join head read (#70)", () => {
+    it("an empty update racing stop still resolves without a head read", async () => {
+        const node = recordingHelia();
+        const chains = stubChains();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        const head = vi.spyOn(chains({ chainId: contest.criteria.bucketChainId })!, "getBlockNumber");
+        const result = await Promise.allSettled([contest.update(), voter.stop()]);
+        expect(result.map((entry) => entry.status)).toEqual(["fulfilled", "fulfilled"]);
+        expect(contest.tally?.ranking).toEqual([]);
+        expect(head).not.toHaveBeenCalled();
+        expect(node.topicValidators.size).toBe(0);
+        expect(node.responderRegistered()).toBe(false);
+        await voter.destroy();
+    });
+
+    async function stoppedVoter(two = false) {
+        const node = recordingHelia();
+        const chains = stubChains();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains });
+        const criteria = bizCriteria();
+        const other = { ...criteria, contestId: "second" };
+        const contest = await voter.createContest({ criteria });
+        const sibling = await voter.createContest({ criteria: other });
+        for (const target of two ? [criteria, other] : [criteria]) {
+            await (await voter.createContestVote({ criteria: target, votes: VOTE, signer: fakeSigner() })).publish();
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        await voter.stop();
+        let release!: (value: bigint) => void;
+        const held = new Promise<bigint>((resolve) => (release = resolve));
+        const head = vi.spyOn(chains({ chainId: criteria.bucketChainId })!, "getBlockNumber").mockReturnValueOnce(held);
+        return { voter, node, contest, sibling, head, release };
+    }
+
+    it.each(["stop", "destroy"] as const)("%s leaves without waiting for the provider", async (action) => {
+        vi.useFakeTimers();
+        try {
+            const { voter, node, contest, head, release } = await stoppedVoter();
+            const result = vi.fn();
+            void contest.update().then(() => result("joined"), result);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(head).toHaveBeenCalledTimes(1);
+            expect(result).not.toHaveBeenCalled();
+            expect(node.topicValidators.has(contest.topic)).toBe(true);
+
+            const left = vi.fn();
+            void voter[action]().then(left);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(left).toHaveBeenCalledOnce();
+            expect(node.topicValidators.size).toBe(0);
+            expect(node.responderRegistered()).toBe(false);
+            expect(result).toHaveBeenCalledWith(action === "destroy" ? expect.any(VoterDestroyedError) : expect.objectContaining({ name: "AbortError" }));
+            if (action === "stop") {
+                // The next join can make a fresh request even before the old one returns.
+                const updated = vi.fn();
+                contest.on("update", updated);
+                void contest.update();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(updated).toHaveBeenCalledOnce();
+                release(43200n * 100n); // stale response would expire the live vote
+                await vi.advanceTimersByTimeAsync(0);
+                expect(updated).toHaveBeenCalledOnce();
+                expect(contest.tally?.ranking[0]?.weight).toBe(1n);
+                expect((await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord()).count).toBe(1);
+                await voter.destroy();
+            } else {
+                release(43200n);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(node.topicValidators.size).toBe(0);
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each(["update", "publish"])("a %s queued behind an interrupted join cannot proceed", async (queued) => {
+        vi.useFakeTimers();
+        try {
+            const { voter, contest, head, release } = await stoppedVoter();
+            const signer = fakeSigner(WALLET_B);
+            const sign = vi.spyOn(signer, "signBallot");
+            const ballot = await voter.createContestVote({ criteria: contest.criteria, votes: OTHER_VOTE, signer });
+            const first = queued === "update" ? ballot.publish() : contest.update();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            const second = queued === "update" ? contest.update() : ballot.publish();
+            const result = vi.fn();
+            void Promise.allSettled([first, second]).then(result);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(result).not.toHaveBeenCalled();
+            await contest.stop();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(sign).not.toHaveBeenCalled();
+            expect(head).toHaveBeenCalledOnce();
+            const cancelled = { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) };
+            expect(result).toHaveBeenCalledWith([cancelled, cancelled]);
+            release(43200n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("stop during the final join prune cancels the update and queued publish", async () => {
+        vi.useFakeTimers();
+        const make = vi.spyOn(crdt, "makeVoteCrdt");
+        try {
+            const { voter, contest, release } = await stoppedVoter();
+            const created = make.mock.results[0];
+            if (created?.type !== "return") throw new Error("expected the first contest's CRDT");
+            const state = created.value;
+            const prune = state.prune.bind(state);
+            let stopped: Promise<void> | undefined;
+            vi.spyOn(state, "prune").mockImplementationOnce(async (bucket) => {
+                const removed = await prune(bucket);
+                stopped = contest.stop();
+                return removed;
+            });
+            const signer = fakeSigner(WALLET_B);
+            const sign = vi.spyOn(signer, "signBallot");
+            const ballot = await voter.createContestVote({ criteria: contest.criteria, votes: OTHER_VOTE, signer });
+            const outcomes = Promise.allSettled([contest.update(), ballot.publish()]);
+            await vi.advanceTimersByTimeAsync(0);
+            release(43200n);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(stopped).toBeDefined();
+            await stopped;
+            expect(sign).not.toHaveBeenCalled();
+            const cancelled = { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) };
+            expect(await outcomes).toEqual([cancelled, cancelled]);
+            await voter.destroy();
+        } finally {
+            make.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it("an update on a fully joined engine still resolves when stop runs in the same turn", async () => {
+        const node = recordingHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        await (await voter.createContestVote({ criteria: contest.criteria, votes: VOTE, signer: fakeSigner() })).publish();
+        await Promise.all([contest.update(), contest.stop()]);
+        expect(node.topicValidators.size).toBe(0);
+        await voter.destroy();
+    });
+
+    it("a queued rejoin keeps its listeners when stop interrupts the preceding head", async () => {
+        vi.useFakeTimers();
+        try {
+            const { voter, node, contest, head, release } = await stoppedVoter();
+            const updated = vi.fn();
+            contest.on("update", updated);
+            const failed = vi.fn();
+            void contest.update().catch(failed);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            const done = vi.fn();
+            void Promise.all([contest.stop(), contest.update()]).then(done);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(done).toHaveBeenCalledOnce();
+            expect(failed).toHaveBeenCalledOnce();
+            expect(updated).toHaveBeenCalledOnce();
+            expect(node.topicValidators.has(contest.topic)).toBe(true);
+            release(43200n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("a stop during an empty snapshot read cancels the queued publish before signing", async () => {
+        vi.useFakeTimers();
+        const store = makeMemoryStorage();
+        const make = vi.spyOn(storage, "makeStorage").mockReturnValueOnce(store);
+        try {
+            let release!: () => void;
+            const pending = new Promise<void>((resolve) => (release = resolve));
+            const read = vi.spyOn(store.openSnapshots(), "get").mockImplementationOnce(async () => {
+                await pending;
+                return undefined;
+            });
+            const node = recordingHelia();
+            const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            const signer = fakeSigner();
+            const sign = vi.spyOn(signer, "signBallot");
+            const ballot = await voter.createContestVote({ criteria: contest.criteria, votes: VOTE, signer });
+            const outcomes = Promise.allSettled([contest.update(), ballot.publish()]);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(read).toHaveBeenCalledOnce();
+            const stopped = contest.stop();
+            release();
+            await stopped;
+            const cancelled = { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) };
+            expect.soft(sign).not.toHaveBeenCalled();
+            expect(await outcomes).toEqual([cancelled, cancelled]);
+            expect(node.broadcasts).toEqual([]);
+            await voter.destroy();
+        } finally {
+            make.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it("a cached checkpoint sample cannot supersede a fresh tally read in flight", async () => {
+        vi.useFakeTimers();
+        try {
+            const { voter, contest, head, release } = await stoppedVoter();
+            const tally = contest.getTally();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            const served = await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+            expect(served.count).toBe(1);
+            expect(head).toHaveBeenCalledOnce();
+            release(43200n * 100n);
+            expect((await tally).ranking).toEqual([]);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each(["tally", "checkpoint"])("a late shared head cannot prune a sibling after a fresher %s sample", async (via) => {
+        vi.useFakeTimers();
+        try {
+            const { voter, contest, sibling, head, release } = await stoppedVoter(true);
+            const first = contest.update().catch((error: unknown) => error);
+            const join = sibling.update();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            await contest.stop();
+            expect(await first).toMatchObject({ name: "AbortError" });
+
+            // The new provider response is authoritative, even if the old endpoint
+            // was ahead. Installing its late result would permanently prune this vote.
+            if (via === "tally") {
+                expect((await sibling.getTally()).ranking[0]?.weight).toBe(1n);
+            } else {
+                await contest.getTally();
+                const served = await (sibling as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+                expect(served.count).toBe(1);
+            }
+            expect(head).toHaveBeenCalledTimes(2);
+            release(43200n * 100n);
+            await join;
+            expect((await sibling.getTally()).ranking[0]?.weight).toBe(1n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("stopping one contest preserves a sibling's slow join on the shared read", async () => {
+        vi.useFakeTimers();
+        try {
+            const { voter, node, contest, sibling, head, release } = await stoppedVoter(true);
+            const result = vi.fn();
+            void contest.update().catch(result);
+            const joined = vi.fn();
+            void sibling.update().then(joined);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledTimes(1);
+            expect(node.topicValidators.size).toBe(2);
+            const left = vi.fn();
+            void contest.stop().then(left);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(left).toHaveBeenCalledOnce();
+            expect(result).toHaveBeenCalledOnce();
+            expect(node.topicValidators.has(contest.topic)).toBe(false);
+            expect(node.topicValidators.has(sibling.topic)).toBe(true);
+            expect(node.responderRegistered()).toBe(true);
+            expect(joined).not.toHaveBeenCalled();
+            // The host can answer a new call even while the sibling waits for the original one.
+            const rejoined = vi.fn();
+            void contest.update().then(rejoined);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(rejoined).toHaveBeenCalledOnce();
+            expect(joined).not.toHaveBeenCalled();
+            release(43200n);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(joined).toHaveBeenCalledOnce();
+            expect(sibling.tally?.ranking[0]?.weight).toBe(1n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 
