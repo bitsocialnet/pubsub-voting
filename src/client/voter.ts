@@ -2577,7 +2577,10 @@ class ContestEngine {
         // an empty contest never reads at all.
         const bucket = this.#crdt.nodeCount() > 0 ? await this.#refreshBucket({ maxAgeMs: HEARTBEAT_INTERVAL_MS }) : this.#currentBucketCache;
         const cached = this.#rootRecordCache;
-        if (!this.#checkpointDirty && cached !== undefined && cached.bucket === bucket) return cached;
+        // Starting an encode consumes the dirty flag before its block writes. While those
+        // writes are pending or after one fails, the previous cache is still stale. A peer
+        // request or snapshot flush must re-encode instead of reusing it.
+        if (!this.#checkpointDirty && this.#cachedEncode === this.#encodesStarted && cached?.bucket === bucket) return cached;
         // Serve only fully verified bundles: a provisional admit must not propagate through our
         // checkpoint, and the eligibility-filtered LWW reduction falls back to a wallet's newest
         // VERIFIED bundle when its newest overall is still pending (see crdt/types.ts). Nor an own
