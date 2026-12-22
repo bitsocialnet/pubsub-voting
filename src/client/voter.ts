@@ -604,7 +604,7 @@ interface ResolvedDeps {
      * {@link ContestEngine#refreshBucket}) — shares one head read per chain instead of each firing
      * its own, without ever serving a stale head to a later read. See {@link makeHeadReader}.
      */
-    readHead: HeadReader;
+    requestHead: ReturnType<typeof makeHeadRequests>;
     /**
      * The voter's persisted gate results, shared across ALL contests (keys carry each
      * contest's rule hash, so two contests over one gate — a 5chan-style directory — share
@@ -800,7 +800,7 @@ function makePerPeerBudget(limitPerPeer: number): <T>(peerId: string, task: () =
 }
 
 /**
- * The {@link ResolvedDeps.readHead} factory: coalesce CONCURRENT `getBlockNumber` calls to one chain
+ * The {@link ResolvedDeps.requestHead} factory: coalesce CONCURRENT `getBlockNumber` calls to one chain
  * onto a single in-flight read, keyed on the client instance (a `WeakMap`, so a chain the voter stops
  * using is collected). It deliberately does NOT cache across time — the moment a read settles its
  * slot clears, so the next caller reads a fresh head. Only callers that arrive WHILE a read is in
@@ -828,28 +828,45 @@ function makePerPeerBudget(limitPerPeer: number): <T>(peerId: string, task: () =
  * shared by latecomers to the same failed read.
  */
 export function makeHeadReader(): HeadReader {
-    const inFlight = new WeakMap<ChainClient, Promise<bigint>>();
-    const lastSettled = new WeakMap<ChainClient, { head: bigint; at: number }>();
-    return (chain, opts) => {
-        // A caller that can tolerate a bounded-age head (housekeeping: the heartbeat's expiry
-        // prune, issue #52) shares the last SETTLED sample across every contest on the chain, so a
-        // directory's independently jittered ticks cost one read per chain per window rather than
-        // one per contest. Callers that pass no bound never see a stale head (the verify path).
+    const request = makeHeadRequests();
+    return (chain, opts) => request(chain, opts).head;
+}
+
+interface HeadReadOptions {
+    maxAgeMs?: number;
+    signal?: AbortSignal;
+}
+
+export type HeadReader = (chain: ChainClient, opts?: HeadReadOptions) => Promise<bigint>;
+
+interface HeadRequest {
+    order: number;
+    head: Promise<bigint>;
+}
+
+/** Coalesced callers and bounded-age cache hits keep the original provider request's order. */
+function makeHeadRequests() {
+    let order = 0;
+    const inFlight = new WeakMap<ChainClient, HeadRequest>();
+    const lastSettled = new WeakMap<ChainClient, { request: HeadRequest; at: number }>();
+    return (chain: ChainClient, opts?: HeadReadOptions & { direct?: boolean }): HeadRequest => {
+        // Signing needs its own fresh sample and does not populate the shared cache.
+        if (opts?.direct) return { order: ++order, head: chain.getBlockNumber() };
         if (opts?.maxAgeMs !== undefined) {
             const sample = lastSettled.get(chain);
-            if (sample !== undefined && Date.now() - sample.at <= opts.maxAgeMs) return Promise.resolve(sample.head);
+            if (sample !== undefined && Date.now() - sample.at <= opts.maxAgeMs) return sample.request;
         }
-        let head = inFlight.get(chain);
-        if (head === undefined) {
-            const started = chain.getBlockNumber();
-            head = started;
+        let request = inFlight.get(chain);
+        if (request === undefined) {
+            const started = { order: ++order, head: chain.getBlockNumber() };
+            request = started;
             inFlight.set(chain, started);
             // A stopped join can retire its request before it settles. A late result
             // owns neither the next request's slot nor the heartbeat's last sample.
-            started.then(
-                (value) => {
+            started.head.then(
+                () => {
                     if (inFlight.get(chain) !== started) return;
-                    lastSettled.set(chain, { head: value, at: Date.now() });
+                    lastSettled.set(chain, { request: started, at: Date.now() });
                     inFlight.delete(chain);
                 },
                 () => {
@@ -858,28 +875,23 @@ export function makeHeadReader(): HeadReader {
             );
         }
         const signal = opts?.signal;
-        if (!signal) return head;
-        // Retire the slot for future calls, but never cancel another contest's wait
-        // or the provider's request. The host may itself coalesce the next call.
-        const pending = head;
-        return new Promise<bigint>((resolve, reject) => {
+        if (!signal) return request;
+        // Retire only this slot. A sibling still waits for the original answer,
+        // even if the host reuses its promise for another request.
+        const pending = request;
+        const head = new Promise<bigint>((resolve, reject) => {
             const cancel = (): void => {
                 if (inFlight.get(chain) === pending) inFlight.delete(chain);
                 reject(signal.reason);
             };
-            pending.then(resolve, reject).then(() => signal.removeEventListener("abort", cancel));
+            pending.head.then(resolve, reject).then(() => signal.removeEventListener("abort", cancel));
             // For a join already queued when stop ran, preserve an immediate RPC failure.
             if (signal.aborted) queueMicrotask(cancel);
             else signal.addEventListener("abort", cancel, { once: true });
         });
+        return { order: pending.order, head };
     };
 }
-
-/**
- * The voter-wide head reader: coalesces concurrent reads per chain, and — only when a caller
- * passes `maxAgeMs` — serves the last settled sample while it is no older than that.
- */
-export type HeadReader = (chain: ChainClient, opts?: { maxAgeMs?: number; signal?: AbortSignal }) => Promise<bigint>;
 
 /**
  * How long the root-record batcher holds a peer's first request open, waiting for its siblings.
@@ -1283,6 +1295,9 @@ class ContestEngine {
      * expiry filter (`current`) reads it, so decayed votes drop without a per-read chain call.
      */
     #currentBucketCache = 0;
+    // A sibling leaving can retire the shared head request without cancelling our wait.
+    // Order successful reads by request, not block height (the chain can move back).
+    #bucketReadApplied = 0;
     /**
      * The on-demand checkpoint cache: the last encoded root record, the bucket it was encoded
      * at, and the encoded blocks themselves (also in the blockstore; kept here so the snapshot
@@ -1629,7 +1644,7 @@ class ContestEngine {
     /**
      * Read the gating-chain head and update {@link #currentBucketCache}; returns the bucket.
      *
-     * The head read goes through the voter-wide {@link ResolvedDeps.readHead} coalescer, NOT the raw
+     * The head read goes through the voter-wide {@link ResolvedDeps.requestHead} coalescer, NOT the raw
      * client, because the tally recompute calls this on EVERY state change: a cold directory join
      * admits ~one chased bundle per contest and then settles two deferred checks per bundle, so a
      * 63-contest join drives ~4 recomputes per contest ≈ 250 tally computes in a couple of seconds,
@@ -1641,9 +1656,12 @@ class ContestEngine {
      * Measured on the production 5chan cold start: 252 head-read requests → 66 actual `getBlockNumber`
      * (−74%). This is an RPC-load / churn reduction, not a first-tally latency win (see the commit).
      */
-    async #refreshBucket(opts?: { maxAgeMs?: number; signal?: AbortSignal }): Promise<number> {
-        const head = await this.#deps.readHead(this.#ruleChain, opts);
+    async #refreshBucket(opts?: HeadReadOptions): Promise<number> {
+        const request = this.#deps.requestHead(this.#ruleChain, opts);
+        const head = await request.head;
         opts?.signal?.throwIfAborted();
+        if (request.order < this.#bucketReadApplied) return this.#currentBucketCache;
+        this.#bucketReadApplied = request.order;
         this.#currentBucketCache = this.#bucketMath.bucketForBlock(Number(head));
         // A bounded-age sample may be minutes old; only a genuine read renews the 1 s memo.
         if (opts?.maxAgeMs === undefined) this.#headReadMs = Date.now();
@@ -1653,13 +1671,13 @@ class ContestEngine {
     /**
      * The current head on `chain`, handed to every rule as `ctx.head` (verify/bundle.ts,
      * verify/background.ts, tally/tally.ts all take this seam). It goes through the voter-wide
-     * {@link ResolvedDeps.readHead} coalescer for the same reason {@link #refreshBucket} does:
+     * {@link ResolvedDeps.requestHead} coalescer for the same reason {@link #refreshBucket} does:
      * a rule that scores current state puts this on the verify path, so a directory-wide gossip
      * burst would otherwise fire one `eth_blockNumber` per contest per message instead of
      * sharing one in-flight read per chain.
      */
     async #readHead(args: { chain: ChainClient }): Promise<{ block: number }> {
-        return { block: Number(await this.#deps.readHead(args.chain)) };
+        return { block: Number(await this.#deps.requestHead(args.chain).head) };
     }
 
     /**
@@ -1926,6 +1944,7 @@ class ContestEngine {
             if (!this.#joinReady) signal.throwIfAborted();
             return;
         }
+        const stoppedBeforeStart = signal.aborted;
         this.#activeJoin = signal;
         this.#joinReady = false;
         // A host may have collected this stopped contest's old checkpoint blocks.
@@ -2054,9 +2073,13 @@ class ContestEngine {
         if (this.#crdt.nodeCount() > 0) {
             await this.#refreshBucket({ signal });
             await this.#pruneDecayed();
-            // Stop can run during pruning, before queued joins may rely on readiness.
-            signal.throwIfAborted();
+        } else if (stoppedBeforeStart) {
+            // A same-turn stop can precede even the first empty update. Let that
+            // read resolve as before, without making this join ready for a send.
+            return;
         }
+        // Stop can interrupt an empty snapshot read as well as a nonempty prune.
+        signal.throwIfAborted();
         this.#joinReady = true;
     }
 
@@ -2309,9 +2332,12 @@ class ContestEngine {
         signer: VoteSigner,
         opts: PublishCallbacks & { namesSettled: boolean }
     ): Promise<{ bundle: VotesBundle; encoded: Uint8Array; cid: CID }> {
-        const head = await this.#ruleChain.getBlockNumber();
-        const bucket = this.#bucketMath.bucketForBlock(Number(head));
-        this.#currentBucketCache = bucket;
+        const request = this.#deps.requestHead(this.#ruleChain, { direct: true });
+        const bucket = this.#bucketMath.bucketForBlock(Number(await request.head));
+        if (request.order > this.#bucketReadApplied) {
+            this.#bucketReadApplied = request.order;
+            this.#currentBucketCache = bucket;
+        }
         const blockNumber = this.#bucketMath.sampleBlockForBucket(bucket);
         const typedData = ballotTypedData({ criteriaCid: this.#criteriaCid, chainId: this.#chainId, votes, blockNumber });
         const signature = await signer.signBallot(typedData);
@@ -3339,7 +3365,7 @@ export class PubsubVoter implements VoteClient {
             // chain: a cold-start burst of concurrent tally recomputes shares one in-flight
             // getBlockNumber per chain instead of each firing its own (see makeHeadReader /
             // #refreshBucket).
-            readHead: makeHeadReader(),
+            requestHead: makeHeadRequests(),
             gateStore: this.#storage.openLru({ cacheName: "gate-results", maxItems: GATE_RESULTS_MAX_ITEMS }),
             nameResolutionCache: makeNameResolutionCache(
                 this.#storage.openLru({ cacheName: "name-resolutions", maxItems: NAME_RESOLUTIONS_MAX_ITEMS })

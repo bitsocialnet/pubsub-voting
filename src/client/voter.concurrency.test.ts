@@ -3,6 +3,8 @@ import type { PeerId } from "@libp2p/interface";
 import { PubsubVoter, type PublishingState } from "./voter.js";
 import { VoterDestroyedError } from "../errors.js";
 import { bundleCidForBytes, encodeBundle } from "../crdt/codec.js";
+import * as storage from "../storage/node.js";
+import { makeMemoryStorage } from "../storage/memory.js";
 import * as crdt from "../crdt/crdt.js";
 import { encodeRootMessage, type RootRecord } from "../transport/messages.js";
 import type { ChainClient, ChainClientFactory } from "../chain/types.js";
@@ -469,6 +471,88 @@ describe("teardown during a join head read (#70)", () => {
             expect(updated).toHaveBeenCalledOnce();
             expect(node.topicValidators.has(contest.topic)).toBe(true);
             release(43200n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("a stop during an empty snapshot read cancels the queued publish before signing", async () => {
+        vi.useFakeTimers();
+        const store = makeMemoryStorage();
+        const make = vi.spyOn(storage, "makeStorage").mockReturnValueOnce(store);
+        try {
+            let release!: () => void;
+            const pending = new Promise<void>((resolve) => (release = resolve));
+            const read = vi.spyOn(store.openSnapshots(), "get").mockImplementationOnce(async () => {
+                await pending;
+                return undefined;
+            });
+            const node = recordingHelia();
+            const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            const signer = fakeSigner();
+            const sign = vi.spyOn(signer, "signBallot");
+            const ballot = await voter.createContestVote({ criteria: contest.criteria, votes: VOTE, signer });
+            const outcomes = Promise.allSettled([contest.update(), ballot.publish()]);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(read).toHaveBeenCalledOnce();
+            const stopped = contest.stop();
+            release();
+            await stopped;
+            const cancelled = { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) };
+            expect.soft(sign).not.toHaveBeenCalled();
+            expect(await outcomes).toEqual([cancelled, cancelled]);
+            expect(node.broadcasts).toEqual([]);
+            await voter.destroy();
+        } finally {
+            make.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it("a cached checkpoint sample cannot supersede a fresh tally read in flight", async () => {
+        vi.useFakeTimers();
+        try {
+            const { voter, contest, head, release } = await stoppedVoter();
+            const tally = contest.getTally();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            const served = await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+            expect(served.count).toBe(1);
+            expect(head).toHaveBeenCalledOnce();
+            release(43200n * 100n);
+            expect((await tally).ranking).toEqual([]);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each(["tally", "checkpoint"])("a late shared head cannot prune a sibling after a fresher %s sample", async (via) => {
+        vi.useFakeTimers();
+        try {
+            const { voter, contest, sibling, head, release } = await stoppedVoter(true);
+            const first = contest.update().catch((error: unknown) => error);
+            const join = sibling.update();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            await contest.stop();
+            expect(await first).toMatchObject({ name: "AbortError" });
+
+            // The new provider response is authoritative, even if the old endpoint
+            // was ahead. Installing its late result would permanently prune this vote.
+            if (via === "tally") {
+                expect((await sibling.getTally()).ranking[0]?.weight).toBe(1n);
+            } else {
+                await contest.getTally();
+                const served = await (sibling as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+                expect(served.count).toBe(1);
+            }
+            expect(head).toHaveBeenCalledTimes(2);
+            release(43200n * 100n);
+            await join;
+            expect((await sibling.getTally()).ranking[0]?.weight).toBe(1n);
             await voter.destroy();
         } finally {
             vi.useRealTimers();
