@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.3](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.2...v0.8.3) (2026-12-22)
+
+### Bug Fixes
+
+* **client:** cancel empty restores and retain the newest head sample ([c3db547](https://github.com/bitsocialnet/pubsub-voting/commit/c3db547274c14f34040ae9eee7bc83a5bbc399c8))
+* **client:** cancel queued joins when stop interrupts pruning ([110f142](https://github.com/bitsocialnet/pubsub-voting/commit/110f142b76a0c78780210b2d51a40496eca43ec5))
+* **client:** distinguish interrupted joins and discard late restore writes ([d496ae3](https://github.com/bitsocialnet/pubsub-voting/commit/d496ae359d7b8d2d346d0cef28e600ec8cc036e2))
+* **client:** let teardown interrupt a join waiting for the chain head ([eac1939](https://github.com/bitsocialnet/pubsub-voting/commit/eac1939194101c404e1408edf714e10b86913ff2))
+
 ## [0.8.2](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.1...v0.8.2) (2026-12-22)
 
 ### Bug Fixes
