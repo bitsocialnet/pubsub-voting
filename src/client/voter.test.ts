@@ -3491,6 +3491,92 @@ describe("publisher verification states", () => {
         vi.useRealTimers();
     });
 
+    it.each(["accept", "evict"] as const)("reports the shared verdict to both ballots with the same CID (%s)", async (outcome) => {
+        vi.useFakeTimers();
+        const { chains, release } = gatedChainsAt(() => 43200n);
+        const voter = new PubsubVoter({
+            dataPath: false,
+            helia: fakeHelia(),
+            chains: outcome === "accept" ? chains : stubChains({ balance: 0n })
+        });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const errors: unknown[] = [];
+            first.on("error", (error) => errors.push(error));
+            second.on("error", (error) => errors.push(error));
+            const { cid } = await first.publish();
+            expect((await second.publish()).cid.equals(cid)).toBe(true);
+            expect(first.publishingState).toBe("published");
+            release();
+            await vi.advanceTimersByTimeAsync(outcome === "accept" ? 0 : GATE_GRACE_MS + GATE_RETRY_MS * 2);
+            expect(contest.checksFor(cid)?.chainVerified).toBe(outcome === "accept" ? true : undefined);
+            const state = outcome === "accept" ? "verified-locally" : "failed";
+            expect([first.publishingState, second.publishingState]).toEqual([state, state]);
+            expect(errors.filter((error) => error instanceof VoteEvictedError)).toHaveLength(outcome === "accept" ? 0 : 2);
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("reports the first peer checkpoint to both ballots with the same CID", async () => {
+        vi.useFakeTimers();
+        const { helia, validators } = checkpointHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia, chains: stubChains() });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const { cid } = await first.publish();
+            expect((await second.publish()).cid.equals(cid)).toBe(true);
+            await vi.advanceTimersByTimeAsync(0);
+            const record = await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+            await validators.get(contest.topic)!({ toString: () => "peer" } as PeerId, {
+                topic: contest.topic,
+                data: encodeRootMessage(record)
+            });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.checkpointPeersFor(cid)).toEqual(["peer"]);
+            expect([first.publishingState, second.publishingState]).toEqual(["verified-by-peer", "verified-by-peer"]);
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("a failed duplicate does not take the first ballot's eviction or report a second error", async () => {
+        vi.useFakeTimers();
+        const helia = fakeHelia();
+        const pubsub = helia.libp2p.services.pubsub as PubsubService;
+        const voter = new PubsubVoter({ dataPath: false, helia, chains: stubChains({ balance: 0n }) });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const contestError = vi.fn();
+            contest.on("error", contestError);
+            await contest.update();
+            const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const secondError = vi.fn();
+            second.on("error", secondError);
+            await first.publish();
+            vi.spyOn(pubsub, "publish").mockRejectedValueOnce(new Error("NoPeersSubscribedToTopic"));
+            await expect(second.publish()).rejects.toThrow("NoPeersSubscribedToTopic");
+            await vi.advanceTimersByTimeAsync(GATE_GRACE_MS + GATE_RETRY_MS * 2);
+            expect(first.publishingState).toBe("failed");
+            expect(secondError).toHaveBeenCalledTimes(1);
+            expect(contestError).toHaveBeenCalledTimes(1);
+            expect(contestError).toHaveBeenCalledWith(expect.any(VoteEvictedError));
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
+    });
+
     it("does not fail a re-publish when the attempt it superseded is evicted", async () => {
         vi.useFakeTimers();
         let head = 43200n;
