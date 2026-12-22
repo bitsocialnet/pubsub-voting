@@ -927,6 +927,59 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         await voterB.destroy();
     });
 
+    it.each(["pending", "failed"] as const)("persists both votes on restart despite a %s checkpoint encode for a peer", async (state) => {
+        const dataPath = await tempDataPath();
+        const helia = fakeHelia();
+        const voter = new PubsubVoter({ dataPath, helia, chains: stubChains() });
+        const criteria = bizCriteria();
+        const contest = await voter.createContest({ criteria });
+        const rootRecord = () => (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
+        vi.useFakeTimers();
+        try {
+            // Cache one winner, then settle a second in the same bucket.
+            const publish = async (signer: VoteSigner) => {
+                const { cid } = await (await voter.createContestVote({ criteria, votes: VOTE, signer })).publish();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(contest.checksFor(cid)?.chainVerified).toBe(true);
+            };
+            await publish(realSigner());
+            expect((await rootRecord()).count).toBe(1);
+            await publish(realSigner(SECOND_TEST_PRIVATE_KEY));
+
+            // A peer requests the new checkpoint. Its first put is still pending or has
+            // failed when the snapshot timer fires. The old cache must stay invalid.
+            let release!: () => void;
+            const hold = new Promise<void>((resolve) => (release = resolve));
+            const put = vi.spyOn(helia.blockstore, "put").mockImplementationOnce(async (cid) => {
+                if (state === "failed") throw new Error("transient put failure");
+                await hold;
+                return cid;
+            });
+            const request = rootRecord();
+            if (state === "failed") await expect(request).rejects.toThrow("transient put failure");
+            else {
+                await vi.advanceTimersByTimeAsync(0);
+                expect(put).toHaveBeenCalled();
+            }
+            await vi.advanceTimersByTimeAsync(10_000);
+            release();
+            if (state === "pending") expect((await request).count).toBe(2);
+        } finally {
+            vi.useRealTimers();
+            await voter.destroy();
+        }
+
+        // Start with an empty blockstore and no peers. Only the persisted snapshot remains.
+        const reader = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+        try {
+            const restored = await reader.createContest({ criteria });
+            await restored.update();
+            expect(restored.tally?.ranking[0]?.weight).toBe(2n);
+        } finally {
+            await reader.destroy();
+        }
+    });
+
     it("discards a corrupt snapshot blob and joins empty (the pre-persistence behavior)", async () => {
         const dataPath = await tempDataPath();
         const { makeStorage } = await import("../storage/node.js");
