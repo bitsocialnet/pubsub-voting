@@ -139,6 +139,46 @@ function tieReadChains(): { chains: ChainClientFactory; fail: (on: boolean) => v
 }
 
 describe("join/leave transitions never interleave", () => {
+    it("concurrent updates both wait for the initial tally", async () => {
+        const node = recordingHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        const updated = vi.fn();
+        contest.on("update", updated);
+        const first = contest.update();
+        await contest.update();
+        expect(contest.tally).toBeDefined();
+        await first;
+        expect(updated).toHaveBeenCalledTimes(1);
+        await voter.destroy();
+    });
+
+    it("a rejected join reports the failure to both callers and leaves a queued rejoin subscribed", async () => {
+        const node = recordingHelia();
+        const chains = stubChains();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains });
+        const criteria = bizCriteria();
+        const contest = await voter.createContest({ criteria });
+        // A nonempty contest reads the head on rejoin. Only the first such read fails.
+        const sent = await (await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() })).publish();
+        await vi.waitFor(() => expect(contest.checksFor(sent.cid)?.chainVerified).toBe(true));
+        await voter.stop();
+        const error = new Error("head unavailable");
+        vi.spyOn(chains({ chainId: criteria.bucketChainId })!, "getBlockNumber").mockRejectedValueOnce(error);
+
+        const updated = vi.fn();
+        contest.on("update", updated);
+        const results = await Promise.allSettled([contest.update(), contest.update(), contest.stop(), contest.update()]);
+
+        expect(results[0]).toEqual({ status: "rejected", reason: error });
+        expect.soft(results[1]).toEqual(results[0]);
+        expect(results[2]?.status).toBe("fulfilled");
+        expect(results[3]?.status).toBe("fulfilled");
+        expect(node.topicValidators.has(contest.topic)).toBe(true);
+        expect(updated).toHaveBeenCalledTimes(1);
+        await voter.destroy();
+    });
+
     it("stop() then update() without awaiting the stop leaves the contest joined with a live transport", async () => {
         const node = recordingHelia();
         const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
