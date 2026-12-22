@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.2](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.1...v0.8.2) (2026-12-22)
+
+### Bug Fixes
+
+* **client:** defer snapshot writes until initial restore finishes ([ca0b9ac](https://github.com/bitsocialnet/pubsub-voting/commit/ca0b9ac8805b923de946bd8ac6a6ad767eb7c8d1))
+* **client:** deliver a shared bundle verdict to each publishing ballot ([58faf3e](https://github.com/bitsocialnet/pubsub-voting/commit/58faf3ec86eade159fd0fc31a0bfcf045e833fc5))
+* **client:** keep stale checkpoints out of the snapshot during encoding ([3f34bfc](https://github.com/bitsocialnet/pubsub-voting/commit/3f34bfc6688d35a974fad5d75ea90b8a7da2379c))
+* **client:** keep the previous vote while a replacement is being admitted ([37a39be](https://github.com/bitsocialnet/pubsub-voting/commit/37a39be2c0d4530a75d4c6fdba4d1eb51df12ab1))
+* **client:** preserve eviction feedback across failed retries ([1127da4](https://github.com/bitsocialnet/pubsub-voting/commit/1127da437d9119c2c3709bf0c67303d1e0a03b21))
+* **client:** reject a pending signature after stop and rejoin ([570e6f8](https://github.com/bitsocialnet/pubsub-voting/commit/570e6f8c8b4629c9e4bb2126e98558a42f36c633))
+* **client:** retire the old heartbeat across stop and rejoin ([98a6237](https://github.com/bitsocialnet/pubsub-voting/commit/98a6237dd339c9977ce5014e6e4c5da57e18bfa1))
+* **client:** share update readiness and preserve rejoined listeners ([2a26bee](https://github.com/bitsocialnet/pubsub-voting/commit/2a26bee8b90db7066b734dffedaf98272dbb44a7))
+
 ## [0.8.1](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.0...v0.8.1) (2026-12-18)
 
 ### Bug Fixes
