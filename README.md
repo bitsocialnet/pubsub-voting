@@ -296,6 +296,8 @@ There is no separate seeder API: a node that joins a topic (via `update()` or `p
 
 ### Lifecycle (`stop` / `destroy`)
 
+If `stop()` interrupts a join waiting for the chain head or restoring a snapshot, the pending `update()` or `publish()` rejects with `AbortError`. An interruption by `destroy()` rejects with `VoterDestroyedError`. Handle that rejection when starting and stopping a contest concurrently. Other contests sharing the same chain read keep waiting for their result. A later join can request the head again, though the host may still share a pending request.
+
 `stop()` leaves every joined topic but keeps the voter **reusable** — each `Contest` can `update()` again and you can `createContest` afterward. `destroy()` is **terminal** (like pkc-js): it leaves every topic, unregisters the fetch responder, and marks the voter and its contests dead — any later `createContest`/`createContestVote`, or a pre-existing `Contest.update()`/`ContestVote.publish()`, throws `VoterDestroyedError` — including a `publish()` still waiting on its wallet signature when `destroy()` runs (a `stop()` landing in that window fails the publish too, since the topic it would broadcast on was left). Construct a new `PubsubVoter` to participate again. (There is no store to dispose — republishing is the client's concern.)
 
 ```ts

@@ -41,7 +41,6 @@ import { encodeBundle, decodeBundle, bundleCidForBytes } from "../crdt/codec.js"
 import type { RuleRegistry } from "../rules/types.js";
 import { resolveRegistry, validateCriteriaRules } from "../rules/registry.js";
 import { makeVoteCrdt } from "../crdt/crdt.js";
-import type { VoteCrdt } from "../crdt/types.js";
 import { makePersistentRuleCache } from "../rules/cache.js";
 import { gateBlame, gateLeaves, gateReason, gateScore, type GateResult } from "../rules/gate.js";
 import { makeBundleVerifier } from "../verify/bundle.js";
@@ -1207,7 +1206,7 @@ class ContestEngine {
     /** The contest's one chain client, also the seed chain for the tally's tie-break block hash. */
     readonly #ruleChain: ChainClient;
     readonly #bucketMath: ReturnType<typeof makeBucketMath>;
-    readonly #crdt: VoteCrdt;
+    readonly #crdt: ReturnType<typeof makeVoteCrdt>;
     readonly #tally: ReturnType<typeof makeTally>;
     /** Live once joined; the gate + gossip wiring for this topic. */
     #transport: VoteTransport | undefined;
@@ -1226,6 +1225,8 @@ class ContestEngine {
     #joins = new AbortController();
     /** The current transport keeps its original signal until its leave finishes. */
     #activeJoin = this.#joins.signal;
+    /** The transport subscribes before the restore and head read have finished. */
+    #joinReady = false;
     /**
      * True while a leave runs. It keeps {@link #transport} (and `#joined`) until its snapshot flush
      * and the unsubscribe are done, so {@link broadcastBundle} reads this to refuse a vote whose
@@ -1894,10 +1895,7 @@ class ContestEngine {
 
     join(): Promise<void> {
         const signal = this.joinSignal;
-        return this.#serialize(async () => {
-            await this.#join(signal);
-            signal.throwIfAborted();
-        });
+        return this.#serialize(() => this.#join(signal));
     }
 
     leave(): Promise<void> {
@@ -1915,8 +1913,13 @@ class ContestEngine {
 
     async #join(signal: AbortSignal): Promise<void> {
         if (this.#destroyed) throw new VoterDestroyedError();
-        if (this.#joined) return;
+        if (this.#joined) {
+            // A queued view or ballot must not mistake an interrupted join for a ready one.
+            if (!this.#joinReady) signal.throwIfAborted();
+            return;
+        }
         this.#activeJoin = signal;
+        this.#joinReady = false;
         // A host may have collected this stopped contest's old checkpoint blocks.
         // Re-encode/re-store them before serving the cached root on a re-join.
         this.#checkpointDirty = true;
@@ -2039,6 +2042,7 @@ class ContestEngine {
             await this.#refreshBucket({ signal });
             await this.#pruneDecayed();
         }
+        this.#joinReady = true;
     }
 
     /**
@@ -2550,7 +2554,7 @@ class ContestEngine {
                 }
                 const offline = await this.#verifier.verifyOffline(bundle);
                 if (!offline.valid) continue; // the bundle's own fault — a sibling's admit stands
-                await this.#crdt.add(bundle);
+                await this.#crdt.add(bundle, signal);
                 this.#recordChecks(cid, bundle, false);
                 pending.push({ cid, bundle });
             } catch {

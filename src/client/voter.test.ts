@@ -1076,6 +1076,44 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         }
     });
 
+    it.each(["stopped", "rejoined"])("a late restore retry write cannot change a %s contest (#70)", async (phase) => {
+        const dataPath = await tempDataPath();
+        await persistOneVote(dataPath);
+        const { chains, fail } = flakyHeadChains();
+        const helia = fakeHelia();
+        const store = helia.blockstore as { put(cid: CID, bytes: Uint8Array): Promise<CID> };
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => (release = resolve));
+        const put = vi.spyOn(store, "put").mockImplementationOnce(async (cid) => {
+            await held;
+            return cid;
+        });
+        const voter = new PubsubVoter({ dataPath, helia, chains });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        vi.useFakeTimers();
+        try {
+            await contest.update(); // initial head read fails, leaving a backlog
+            fail(false);
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(put).toHaveBeenCalledOnce();
+            const cid = put.mock.calls[0]![0];
+            await contest.stop();
+            if (phase === "rejoined") {
+                await contest.update(); // the new join admits the same CID
+                await vi.advanceTimersByTimeAsync(0);
+                expect(contest.checksFor(cid)?.chainVerified).toBe(true);
+            }
+            release();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.checksFor(cid)?.chainVerified).toBe(phase === "rejoined" ? true : undefined);
+            expect((await contest.getTally()).ranking).toHaveLength(phase === "rejoined" ? 1 : 0);
+        } finally {
+            release();
+            vi.useRealTimers();
+            await voter.destroy();
+        }
+    });
+
     it("a new join can recover while the preceding restore retry is still waiting for a head (#70)", async () => {
         const dataPath = await tempDataPath();
         await persistOneVote(dataPath);
@@ -1108,7 +1146,6 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
             await voter.destroy();
         }
     });
-
 
     it("drops the check state of bundles the join-time prune removes (no orphan left to block writes)", async () => {
         // A snapshot older than the expiry window: `verifyOffline` is deliberately expiry-blind

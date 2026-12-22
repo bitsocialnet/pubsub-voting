@@ -204,6 +204,21 @@ describe("join/leave transitions never interleave", () => {
 });
 
 describe("teardown during a join head read (#70)", () => {
+    it("an empty update racing stop still resolves without a head read", async () => {
+        const node = recordingHelia();
+        const chains = stubChains();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        const head = vi.spyOn(chains({ chainId: contest.criteria.bucketChainId })!, "getBlockNumber");
+        const result = await Promise.allSettled([contest.update(), voter.stop()]);
+        expect(result.map((entry) => entry.status)).toEqual(["fulfilled", "fulfilled"]);
+        expect(contest.tally?.ranking).toEqual([]);
+        expect(head).not.toHaveBeenCalled();
+        expect(node.topicValidators.size).toBe(0);
+        expect(node.responderRegistered()).toBe(false);
+        await voter.destroy();
+    });
+
     async function stoppedVoter(two = false) {
         const node = recordingHelia();
         const chains = stubChains();
@@ -262,6 +277,44 @@ describe("teardown during a join head read (#70)", () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it.each(["update", "publish"])("a %s queued behind an interrupted join cannot proceed", async (queued) => {
+        vi.useFakeTimers();
+        try {
+            const { voter, contest, head, release } = await stoppedVoter();
+            const signer = fakeSigner(WALLET_B);
+            const sign = vi.spyOn(signer, "signBallot");
+            const ballot = await voter.createContestVote({ criteria: contest.criteria, votes: OTHER_VOTE, signer });
+            const first = queued === "update" ? ballot.publish() : contest.update();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(head).toHaveBeenCalledOnce();
+            const second = queued === "update" ? contest.update() : ballot.publish();
+            const result = vi.fn();
+            void Promise.allSettled([first, second]).then(result);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(result).not.toHaveBeenCalled();
+            await contest.stop();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(sign).not.toHaveBeenCalled();
+            expect(head).toHaveBeenCalledOnce();
+            const cancelled = { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) };
+            expect(result).toHaveBeenCalledWith([cancelled, cancelled]);
+            release(43200n);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("an update on a fully joined engine still resolves when stop runs in the same turn", async () => {
+        const node = recordingHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        await (await voter.createContestVote({ criteria: contest.criteria, votes: VOTE, signer: fakeSigner() })).publish();
+        await Promise.all([contest.update(), contest.stop()]);
+        expect(node.topicValidators.size).toBe(0);
+        await voter.destroy();
     });
 
     it("a queued rejoin keeps its listeners when stop interrupts the preceding head", async () => {
@@ -324,7 +377,6 @@ describe("teardown during a join head read (#70)", () => {
         }
     });
 });
-
 
 describe("a publish never reports a broadcast that did not happen", () => {
     it("destroy() while the wallet is signing rejects the publish with VoterDestroyedError", async () => {

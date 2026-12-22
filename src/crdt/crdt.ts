@@ -54,7 +54,7 @@ export interface VoteCrdtDeps {
     isProvisional?: (cid: CID) => boolean;
 }
 
-export function makeVoteCrdt(deps: VoteCrdtDeps): VoteCrdt {
+export function makeVoteCrdt(deps: VoteCrdtDeps) {
     const { store, bucketMath, voteExpiryBuckets } = deps;
     const resolve = deps.resolve ?? lwwResolve;
     const isProvisional = deps.isProvisional ?? (() => false);
@@ -115,8 +115,12 @@ export function makeVoteCrdt(deps: VoteCrdtDeps): VoteCrdt {
     }
 
     return {
-        async add(bundle) {
+        async add(bundle, signal?: AbortSignal) {
+            signal?.throwIfAborted();
             const cid = await store.put(bundle);
+            // A restore retry can outlive its join. Check before insertion, since
+            // removing the CID afterwards could erase a newer join's admission.
+            signal?.throwIfAborted();
             bundles.set(cid.toString(), { cid, bundle });
             return cid;
         },
@@ -159,5 +163,5 @@ export function makeVoteCrdt(deps: VoteCrdtDeps): VoteCrdt {
             }
             return removed;
         }
-    };
+    } satisfies VoteCrdt;
 }
