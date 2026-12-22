@@ -1204,7 +1204,7 @@ class ContestEngine {
     #transition: Promise<void> = Promise.resolve();
     /**
      * True while a leave runs. It keeps {@link #transport} (and `#joined`) until its snapshot flush
-     * and the unsubscribe are done, so {@link broadcastBundle} reads this to refuse a vote whose
+     * and the unsubscribe are done, so {@link #broadcastBundle} reads this to refuse a vote whose
      * wallet answered after a `stop()`/`destroy()` had already begun taking the topic down, and
      * {@link #scheduleSnapshotWrite} to arm no write that would fire after the leave.
      */
@@ -2285,6 +2285,12 @@ class ContestEngine {
         return { bundle, encoded, cid };
     }
 
+    /** Bind the send before signing. A wallet prompt can outlast a stop and a whole new join. */
+    prepareBroadcast(): (cid: CID, encoded: Uint8Array) => Promise<{ recipientCount: number }> {
+        const transport = this.#transport;
+        return (cid, encoded) => this.#broadcastBundle(cid, encoded, transport);
+    }
+
     /**
      * Broadcast an encoded bundle inline as a live delta (this wallet's own delta, never the set).
      * Returns how many peers gossipsub sent it directly to. Throws when a `stop()` (or `destroy()`)
@@ -2293,10 +2299,9 @@ class ContestEngine {
      * while the leave still flushes, the transport is up but the topic is being left, and sending
      * then would broadcast after teardown began (after `destroy()`, a terminal voter).
      */
-    async broadcastBundle(cid: CID, encoded: Uint8Array): Promise<{ recipientCount: number }> {
+    async #broadcastBundle(cid: CID, encoded: Uint8Array, transport: VoteTransport | undefined): Promise<{ recipientCount: number }> {
         if (this.#destroyed) throw new VoterDestroyedError();
-        const transport = this.#transport;
-        if (transport === undefined || this.#leaving) {
+        if (transport === undefined || transport !== this.#transport || this.#leaving) {
             throw new Error(
                 "This vote was signed but not broadcast: its contest left the topic (stop()) while the wallet " +
                     "was signing. Nothing reached the network; publish again to send it."
@@ -3064,6 +3069,7 @@ class ContestVotePublication implements ContestVote {
             // the background verifier owns the deferred check).
             const namesSettled = await this.#engine.preflightNames(this.votes);
             await this.#engine.join();
+            const broadcast = this.#engine.prepareBroadcast();
             this.#setState("signing");
             const { bundle, encoded, cid } = await this.#engine.signVote([...this.votes], this.signer, {
                 namesSettled,
@@ -3090,7 +3096,7 @@ class ContestVotePublication implements ContestVote {
             // Only from "signing": a deferred check can settle before this line runs (a cached
             // verdict needs no round trip), and "publishing" would walk that verdict backwards.
             if (this.#state === "signing") this.#setState("publishing");
-            const { recipientCount } = await this.#engine.broadcastBundle(cid, encoded);
+            const { recipientCount } = await broadcast(cid, encoded);
             unsent = undefined;
             // An eviction that landed mid-broadcast already failed this attempt; the outcome
             // still resolves (the bundle DID hit the wire) but the state stays "failed". A

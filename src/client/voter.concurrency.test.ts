@@ -204,6 +204,30 @@ describe("join/leave transitions never interleave", () => {
 });
 
 describe("a publish never reports a broadcast that did not happen", () => {
+    it("a wallet answering after stop and rejoin cannot publish through the new transport", async () => {
+        const node = recordingHelia();
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+        const contest = await voter.createContest({ criteria: bizCriteria() });
+        const prompt = promptSigner();
+        const ballot = await voter.createContestVote({ criteria: bizCriteria(), votes: VOTE, signer: prompt.signer });
+        const publishing = ballot.publish();
+        await vi.waitFor(() => expect(prompt.prompting()).toBe(true));
+
+        await contest.stop();
+        await contest.update();
+        prompt.release();
+
+        await expect(publishing).rejects.toThrow(/not broadcast/);
+        expect(ballot.publishingState).toBe("failed");
+        expect(node.broadcasts).toEqual([]);
+        expect((await contest.getTally()).ranking).toEqual([]);
+
+        // The same ballot can still be sent by an explicit new publish.
+        expect((await ballot.publish()).recipientCount).toBe(1);
+        expect(node.broadcasts).toEqual([contest.topic]);
+        await voter.destroy();
+    });
+
     it("destroy() while the wallet is signing rejects the publish with VoterDestroyedError", async () => {
         const node = recordingHelia();
         const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
