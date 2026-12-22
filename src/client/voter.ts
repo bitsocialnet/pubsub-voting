@@ -2868,8 +2868,8 @@ class ContestView implements Contest {
     readonly #engine: ContestEngine;
     readonly #updateCbs: Array<() => void> = [];
     readonly #errorCbs: Array<(error: unknown) => void> = [];
-    /** True between `update()` and `stop()`: our engine listeners are registered. */
-    #subscribed = false;
+    /** Shared by concurrent callers until stop(). Also identifies who owns the engine listeners. */
+    #subscription: Promise<void> | undefined;
 
     readonly #onEngineUpdate = (): void => {
         for (const cb of [...this.#updateCbs]) cb();
@@ -2902,34 +2902,35 @@ class ContestView implements Contest {
         this.#engine.trackOwnBundle(cid);
     }
 
-    async update(): Promise<void> {
-        if (this.#subscribed) return;
+    update(): Promise<void> {
+        if (this.#subscription !== undefined) return this.#subscription;
         // Registered BEFORE the join, not after: the join restores this contest's persisted
         // snapshot, and every way that can go wrong (a blob discarded as corrupt, a restore an
         // RPC outage left incomplete — `SnapshotError`) is reported on the `error` event from
         // inside `join()`. Attaching afterwards made exactly those reports unobservable.
         this.#engine.addUpdateListener(this.#onEngineUpdate);
         this.#engine.addErrorListener(this.#onEngineError);
-        this.#subscribed = true;
-        try {
-            await this.#engine.join();
-        } catch (error) {
-            // A failed join leaves no subscription behind (a retry must be able to re-arm).
-            this.#engine.removeUpdateListener(this.#onEngineUpdate);
-            this.#engine.removeErrorListener(this.#onEngineError);
-            this.#subscribed = false;
-            throw error;
-        }
-        // Populate `tally` and fire an initial `update` for the current state.
-        await this.#engine.refreshTallyNow();
+        const subscription = this.#engine.join().then(
+            () => this.#engine.refreshTallyNow(),
+            (error: unknown) => {
+                // stop() may already have detached us and a later update() registered the same
+                // callbacks for a new join. Only this subscription's own failure can undo it.
+                if (this.#subscription === subscription) this.#unsubscribe();
+                throw error;
+            }
+        );
+        this.#subscription = subscription;
+        return subscription;
+    }
+
+    #unsubscribe(): void {
+        this.#engine.removeUpdateListener(this.#onEngineUpdate);
+        this.#engine.removeErrorListener(this.#onEngineError);
+        this.#subscription = undefined;
     }
 
     async stop(): Promise<void> {
-        if (this.#subscribed) {
-            this.#engine.removeUpdateListener(this.#onEngineUpdate);
-            this.#engine.removeErrorListener(this.#onEngineError);
-            this.#subscribed = false;
-        }
+        if (this.#subscription !== undefined) this.#unsubscribe();
         await this.#engine.leave();
     }
 
@@ -3431,7 +3432,7 @@ export class PubsubVoter implements VoteClient {
     }
 
     async stop(): Promise<void> {
-        // Reset each read view (detach its engine listeners, clear `#subscribed`) so it can
+        // Reset each read view (detach its engine listeners, clear `#subscription`) so it can
         // `update()` again — this is what keeps `stop()` reusable. Also leave every engine, which
         // covers those with no view (created via `createContestVote`); `leave()` is idempotent, so
         // double-leaving a view's engine is a no-op. Each real leave notifies `#onTopicLeft`, so the
