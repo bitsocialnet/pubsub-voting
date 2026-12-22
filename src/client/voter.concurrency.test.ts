@@ -499,6 +499,37 @@ describe("a failed broadcast takes the vote back out of the local state", () => 
         }
     });
 
+    it("keeps the sent vote when a tally prunes during admission of a failed withdrawal", async () => {
+        const head = { blockNumber: 43200n };
+        let publishes = 0;
+        const node = recordingHelia(async () => {
+            if (++publishes === 2) throw new Error("NoPeersSubscribedToTopic");
+            return {};
+        });
+        const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains(head) });
+        const criteria = bizCriteria();
+        const contest = await voter.createContest({ criteria });
+        const signer = fakeSigner();
+        const original = await (await voter.createContestVote({ criteria, votes: VOTE, signer })).publish();
+        await vi.waitFor(() => expect(contest.checksFor(original.cid)?.chainVerified).toBe(true));
+
+        head.blockNumber += 43200n;
+        const withdrawal = await voter.createContestVote({ criteria, votes: [], signer });
+        const put = node.parkNextPut();
+        const publishing = withdrawal.publish();
+        await vi.waitFor(() => expect(put.parked()).toBe(true));
+        put.release();
+        // Let the blockstore put finish. The tally's head read then resumes between the
+        // CRDT adding the withdrawal and signVote recording its pending checks.
+        await Promise.resolve();
+        const reading = contest.getTally();
+        await expect(publishing).rejects.toThrow("NoPeersSubscribedToTopic");
+        await reading;
+        expect((await contest.getTally()).ranking.map((row) => row.community.publicKey)).toEqual([VALID_KEY]);
+        expect(contest.checksFor(original.cid)?.chainVerified).toBe(true);
+        await voter.destroy();
+    });
+
     it("a failed re-vote leaves the wallet's earlier vote in place, even once the re-vote had settled", async () => {
         let head = 43200n;
         const client = {

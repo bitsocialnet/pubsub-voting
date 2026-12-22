@@ -1322,7 +1322,9 @@ class ContestEngine {
             store,
             bucketMath: this.#bucketMath,
             voteExpiryBuckets: criteria.voteExpiryBuckets,
-            isProvisional: (cid) => this.#isPending(cid) || this.#unsent.has(cid.toString())
+            // An add or merge can expose a winner to a concurrent prune before its caller
+            // records the checks. That gap must still protect the verified predecessor.
+            isProvisional: (cid) => !this.#isFullyVerified(cid) || this.#unsent.has(cid.toString())
         });
 
         // One memo per gate leaf (rules/cache.ts), each shared between the inline forward-gate
@@ -1508,12 +1510,6 @@ class ContestEngine {
             this.#checks.get(cid.toString()) ??
             (this.#carriesName(bundle) ? { chainVerified: false, nameResolved: false } : { chainVerified: false })
         );
-    }
-
-    /** Admitted but at least one deferred network check unsettled (the CRDT's prune shield). */
-    #isPending(cid: CID): boolean {
-        const checks = this.#checks.get(cid.toString());
-        return checks !== undefined && (!checks.chainVerified || checks.nameResolved === false);
     }
 
     /** Every deferred check settled — the bundle may be served in our checkpoint. */
@@ -2356,7 +2352,7 @@ class ContestEngine {
         this.#snapshotTimer = timer;
     }
 
-    /** Any admitted bundle with a deferred check still pending (same predicate as {@link #isPending}). */
+    /** Any admitted bundle with a deferred check still pending. */
     #hasUnsettledChecks(): boolean {
         for (const checks of this.#checks.values()) {
             if (!checks.chainVerified || checks.nameResolved === false) return true;
