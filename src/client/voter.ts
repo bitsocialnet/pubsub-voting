@@ -1443,7 +1443,7 @@ class ContestEngine {
      * Peer evidence can arrive before or after the local verdict, so the two groups of
      * listeners retire independently. Eviction and pruning clear both.
      */
-    readonly #ownPublishes = new Map<string, Map<ContestVote, PendingPublication>>();
+    readonly #ownPublishes = new Map<string, { bundle: VotesBundle; ballots: Map<ContestVote, PendingPublication> }>();
     readonly #ownCheckpointCbs = new Map<string, Map<ContestVote, () => void>>();
     /**
      * Every bundle CID this wallet published that is still in the working set. Unlike
@@ -1523,6 +1523,19 @@ class ContestEngine {
         return checks !== undefined && checks.chainVerified && checks.nameResolved !== false;
     }
 
+    /** One ballot's host listener must not interrupt another ballot's verdict. */
+    #notifyBallot(notify: () => void): void {
+        try {
+            notify();
+        } catch (error) {
+            try {
+                this.#emitError(error);
+            } catch {
+                // The contest's own error listener threw too. Keep delivering to the other ballots.
+            }
+        }
+    }
+
     /** A background check confirmed: flip the flag, re-encode the checkpoint, recount the tally. */
     #settleCheck(cid: CID, key: "chainVerified" | "nameResolved"): void {
         const checks = this.#checks.get(cid.toString());
@@ -1534,7 +1547,7 @@ class ContestEngine {
             const pending = this.#ownPublishes.get(key);
             this.#ownPublishes.delete(key);
             if (pending) {
-                for (const { callbacks } of pending.values()) callbacks.onVerified();
+                for (const { callbacks } of pending.ballots.values()) this.#notifyBallot(callbacks.onVerified);
             }
         }
         this.#onStateChanged();
@@ -1555,12 +1568,13 @@ class ContestEngine {
         this.#forgetOwnBundle(key);
         // Each publication's error names its own bundle. The contest observes one eviction.
         if (pending) {
-            let error: VoteEvictedError | undefined;
-            for (const { bundle, callbacks } of pending.values()) {
-                error = new VoteEvictedError(bundle, verdict);
-                callbacks.onEvicted(error);
+            // A failed same-ballot retry can detach the last listener while the original
+            // send remains live. The contest still needs the original bundle's eviction.
+            const error = new VoteEvictedError(pending.bundle, verdict);
+            for (const { bundle, callbacks } of pending.ballots.values()) {
+                this.#notifyBallot(() => callbacks.onEvicted(bundle === pending.bundle ? error : new VoteEvictedError(bundle, verdict)));
             }
-            if (error) this.#emitError(error);
+            this.#emitError(error);
         }
         this.#onStateChanged();
     }
@@ -2268,8 +2282,8 @@ class ContestEngine {
         // preflight already resolved is recorded settled, so it renders verified immediately.
         this.#recordChecks(cid, bundle, false, opts.namesSettled);
         this.#ownCids.add(key);
-        const pending = this.#ownPublishes.get(key) ?? new Map<ContestVote, PendingPublication>();
-        pending.set(opts.owner, { bundle, callbacks: opts });
+        const pending = this.#ownPublishes.get(key) ?? { bundle, ballots: new Map<ContestVote, PendingPublication>() };
+        pending.ballots.set(opts.owner, { bundle, callbacks: opts });
         this.#ownPublishes.set(key, pending);
         if (!this.#ownCheckpointPeers.has(key)) {
             const peers = this.#ownCheckpointCbs.get(key) ?? new Map<ContestVote, () => void>();
@@ -2316,7 +2330,7 @@ class ContestEngine {
         const key = cid.toString();
         // Another ballot can keep the admission alive. This failed send is done either way.
         if (owner) {
-            this.#ownPublishes.get(key)?.delete(owner);
+            this.#ownPublishes.get(key)?.ballots.delete(owner);
             this.#ownCheckpointCbs.get(key)?.delete(owner);
         }
         const inFlight = this.#unsent.get(key);
@@ -2761,7 +2775,7 @@ class ContestEngine {
                     const waiting = this.#ownCheckpointCbs.get(key);
                     this.#ownCheckpointCbs.delete(key);
                     if (waiting) {
-                        for (const notify of waiting.values()) notify();
+                        for (const notify of waiting.values()) this.#notifyBallot(notify);
                     }
                 }
             }

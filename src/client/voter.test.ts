@@ -3504,8 +3504,19 @@ describe("publisher verification states", () => {
             const contest = await voter.createContest({ criteria });
             const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
             const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            // A listener on one ballot must not break delivery to its sibling.
+            const listenerError = new Error("first listener failed");
+            const report = vi.fn();
+            contest.on("error", report);
+            await contest.update();
+            first.on("publishingstatechange", (state) => {
+                if (state === "verified-locally") throw listenerError;
+            });
             const errors: unknown[] = [];
-            first.on("error", (error) => errors.push(error));
+            first.on("error", (error) => {
+                errors.push(error);
+                throw listenerError;
+            });
             second.on("error", (error) => errors.push(error));
             const { cid } = await first.publish();
             expect((await second.publish()).cid.equals(cid)).toBe(true);
@@ -3515,6 +3526,7 @@ describe("publisher verification states", () => {
             expect(contest.checksFor(cid)?.chainVerified).toBe(outcome === "accept" ? true : undefined);
             const state = outcome === "accept" ? "verified-locally" : "failed";
             expect([first.publishingState, second.publishingState]).toEqual([state, state]);
+            expect(report).toHaveBeenCalledWith(listenerError);
             expect(errors.filter((error) => error instanceof VoteEvictedError)).toHaveLength(outcome === "accept" ? 0 : 2);
         } finally {
             await voter.destroy();
@@ -3534,6 +3546,9 @@ describe("publisher verification states", () => {
             const { cid } = await first.publish();
             expect((await second.publish()).cid.equals(cid)).toBe(true);
             await vi.advanceTimersByTimeAsync(0);
+            first.on("publishingstatechange", (state) => {
+                if (state === "verified-by-peer") throw new Error("peer listener failed");
+            });
             const record = await (contest as unknown as { rootRecord(): Promise<RootRecord> }).rootRecord();
             await validators.get(contest.topic)!({ toString: () => "peer" } as PeerId, {
                 topic: contest.topic,
@@ -3548,7 +3563,7 @@ describe("publisher verification states", () => {
         }
     });
 
-    it("a failed duplicate does not take the first ballot's eviction or report a second error", async () => {
+    it.each(["same", "different"])("a failed retry keeps contest eviction feedback without a second ballot error (%s object)", async (owner) => {
         vi.useFakeTimers();
         const helia = fakeHelia();
         const pubsub = helia.libp2p.services.pubsub as PubsubService;
@@ -3560,7 +3575,7 @@ describe("publisher verification states", () => {
             contest.on("error", contestError);
             await contest.update();
             const first = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
-            const second = await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
+            const second = owner === "same" ? first : await voter.createContestVote({ criteria, votes: VOTE, signer: fakeSigner() });
             const secondError = vi.fn();
             second.on("error", secondError);
             await first.publish();
