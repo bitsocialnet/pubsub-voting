@@ -1170,6 +1170,19 @@ interface CheckpointEncode {
     cids: ReadonlySet<string>;
 }
 
+/** One publication's callbacks. Different ballots can sign the very same bundle. */
+interface PublishCallbacks {
+    owner: ContestVote;
+    onEvicted: (error: VoteEvictedError) => void;
+    onVerified: () => void;
+    onCheckpointedByPeer: () => void;
+}
+
+interface PendingPublication {
+    bundle: VotesBundle;
+    callbacks: PublishCallbacks;
+}
+
 /**
  * One contest's engine: joins the topic behind the validate-before-forward gate, keeps the CRDT in
  * sync (live gossip + cold-start + chase + heartbeat), computes the tally, and signs/broadcasts this
@@ -1427,25 +1440,13 @@ class ContestEngine {
      */
     readonly #checks = new Map<string, BundleChecks>();
     /**
-     * This wallet's own published bundles still awaiting their deferred checks, keyed by CID
-     * string — the bundles whose background EVICTION must be reported instead of silent (see
-     * {@link #evictBundle} / `VoteEvictedError`; remote evictions are normal operation). An
-     * entry is dropped once its checks settle, on evict (after reporting), and on expiry prune.
+     * Each ballot awaiting a verdict for this CID. A re-publish on one object replaces
+     * its earlier callbacks, but a second ballot with identical bytes has its own state.
+     * Peer evidence can arrive before or after the local verdict, so the two groups of
+     * listeners retire independently. Eviction and pruning clear both.
      */
-    readonly #ownPublishes = new Map<string, VotesBundle>();
-    /** Per-own-CID eviction callbacks: the publishing `ContestVote` registers one at sign time. */
-    readonly #ownEvictionCbs = new Map<string, (error: VoteEvictedError) => void>();
-    /**
-     * Per-own-CID verification callbacks — the positive counterpart of {@link #ownEvictionCbs},
-     * registered by the publishing `ContestVote` at sign time and fired once every deferred check
-     * on that bundle has settled clean.
-     */
-    readonly #ownVerifiedCbs = new Map<string, (cid: CID) => void>();
-    /**
-     * Per-own-CID first-peer-checkpoint callbacks. Fires once — the state it drives has no
-     * degrees, and a second peer holding the vote is not a new fact about the publish.
-     */
-    readonly #ownCheckpointCbs = new Map<string, (cid: CID) => void>();
+    readonly #ownPublishes = new Map<string, { bundle: VotesBundle; ballots: Map<ContestVote, PendingPublication> }>();
+    readonly #ownCheckpointCbs = new Map<string, Map<ContestVote, () => void>>();
     /**
      * Every bundle CID this wallet published that is still in the working set. Unlike
      * {@link #ownPublishes} — which exists only to report an eviction and is dropped the moment
@@ -1518,18 +1519,32 @@ class ContestEngine {
         return checks !== undefined && checks.chainVerified && checks.nameResolved !== false;
     }
 
+    /** One ballot's host listener must not interrupt another ballot's verdict. */
+    #notifyBallot(notify: () => void): void {
+        try {
+            notify();
+        } catch (error) {
+            try {
+                this.#emitError(error);
+            } catch {
+                // The contest's own error listener threw too. Keep delivering to the other ballots.
+            }
+        }
+    }
+
     /** A background check confirmed: flip the flag, re-encode the checkpoint, recount the tally. */
     #settleCheck(cid: CID, key: "chainVerified" | "nameResolved"): void {
         const checks = this.#checks.get(cid.toString());
         if (!checks) return; // evicted or pruned while its check was in flight
         checks[key] = true;
-        // A fully settled own publish can no longer be evicted — its verdict is terminal — so
-        // its eviction-reporting entries are done (see #ownPublishes). Tell the publishing
-        // ContestVote first: this is the positive verdict it has no other way to hear.
+        // Retire the local callbacks before notifying each ballot of the shared verdict.
         if (this.#isFullyVerified(cid)) {
             const key = cid.toString();
-            this.#ownVerifiedCbs.get(key)?.(cid);
-            this.#dropOwnTracking(key);
+            const pending = this.#ownPublishes.get(key);
+            this.#ownPublishes.delete(key);
+            if (pending) {
+                for (const { callbacks } of pending.ballots.values()) this.#notifyBallot(callbacks.onVerified);
+            }
         }
         this.#onStateChanged();
     }
@@ -1545,24 +1560,19 @@ class ContestEngine {
         this.#crdt.remove(cid);
         const key = cid.toString();
         this.#checks.delete(key);
-        this.#ownCids.delete(key);
-        this.#ownCheckpointPeers.delete(key);
-        const own = this.#ownPublishes.get(key);
-        if (own) {
-            const error = new VoteEvictedError(own, verdict);
-            const notifyVote = this.#ownEvictionCbs.get(key);
-            this.#forgetOwnBundle(key);
-            notifyVote?.(error);
+        const pending = this.#ownPublishes.get(key);
+        this.#forgetOwnBundle(key);
+        // Each publication's error names its own bundle. The contest observes one eviction.
+        if (pending) {
+            // A failed same-ballot retry can detach the last listener while the original
+            // send remains live. The contest still needs the original bundle's eviction.
+            const error = new VoteEvictedError(pending.bundle, verdict);
+            for (const { bundle, callbacks } of pending.ballots.values()) {
+                this.#notifyBallot(() => callbacks.onEvicted(bundle === pending.bundle ? error : new VoteEvictedError(bundle, verdict)));
+            }
             this.#emitError(error);
         }
         this.#onStateChanged();
-    }
-
-    /** Forget an own publish's eviction-reporting entries (settled, evicted, or expired). */
-    #dropOwnTracking(key: string): void {
-        this.#ownPublishes.delete(key);
-        this.#ownEvictionCbs.delete(key);
-        this.#ownVerifiedCbs.delete(key);
     }
 
     /**
@@ -1572,7 +1582,7 @@ class ContestEngine {
      * that is verified and live (see {@link #ownCids}).
      */
     #forgetOwnBundle(key: string): void {
-        this.#dropOwnTracking(key);
+        this.#ownPublishes.delete(key);
         this.#ownCheckpointCbs.delete(key);
         this.#ownCids.delete(key);
         this.#ownCheckpointPeers.delete(key);
@@ -2235,19 +2245,14 @@ class ContestEngine {
      * reads at), add it to the CRDT, and return the bundle plus its encoded block bytes for
      * broadcast with the wallet the caller hands it (identity is the ballot's, see
      * {@link VoteClient.createContestVote}). `namesSettled` carries the {@link preflightNames}
-     * outcome (default false: name checks still owed to the background verifier); `onEvicted` is
+     * outcome (false: name checks still owed to the background verifier); `onEvicted` is
      * told if a deferred check later evicts THIS bundle — registered here, before the background
      * verifier can possibly settle, so the report cannot be missed.
      */
     async signVote(
         votes: Vote[],
         signer: VoteSigner,
-        opts: {
-            namesSettled?: boolean;
-            onEvicted?: (error: VoteEvictedError) => void;
-            onVerified?: (cid: CID) => void;
-            onCheckpointedByPeer?: (cid: CID) => void;
-        } = {}
+        opts: PublishCallbacks & { namesSettled: boolean }
     ): Promise<{ bundle: VotesBundle; encoded: Uint8Array; cid: CID }> {
         const head = await this.#ruleChain.getBlockNumber();
         const bucket = this.#bucketMath.bucketForBlock(Number(head));
@@ -2262,20 +2267,25 @@ class ContestEngine {
         const encoded = encodeBundle(bundle);
         // Read before #recordChecks below: was this exact bundle admitted before this call? If
         // another publish of these bytes is still in flight, this one shares its rollback.
-        const inFlight = this.#unsent.get(cid.toString());
+        const key = cid.toString();
+        const inFlight = this.#unsent.get(key);
         if (inFlight !== undefined) inFlight.add(encoded);
-        else if (!this.#checks.has(cid.toString())) this.#unsent.set(cid.toString(), new Set([encoded]));
+        else if (!this.#checks.has(key)) this.#unsent.set(key, new Set([encoded]));
         // Own bundles take the same deferred path as a chased checkpoint's: admitted
         // provisionally, then confirmed (or evicted) by the background gate read — so an
         // ineligible wallet's local tally does not silently disagree with the network's, and
         // our checkpoint never serves a vote we have not verified (even our own). A name the
         // preflight already resolved is recorded settled, so it renders verified immediately.
-        this.#recordChecks(cid, bundle, false, opts.namesSettled ?? false);
-        this.#ownPublishes.set(cid.toString(), bundle);
-        this.#ownCids.add(cid.toString());
-        if (opts.onEvicted) this.#ownEvictionCbs.set(cid.toString(), opts.onEvicted);
-        if (opts.onVerified) this.#ownVerifiedCbs.set(cid.toString(), opts.onVerified);
-        if (opts.onCheckpointedByPeer) this.#ownCheckpointCbs.set(cid.toString(), opts.onCheckpointedByPeer);
+        this.#recordChecks(cid, bundle, false, opts.namesSettled);
+        this.#ownCids.add(key);
+        const pending = this.#ownPublishes.get(key) ?? { bundle, ballots: new Map<ContestVote, PendingPublication>() };
+        pending.ballots.set(opts.owner, { bundle, callbacks: opts });
+        this.#ownPublishes.set(key, pending);
+        if (!this.#ownCheckpointPeers.has(key)) {
+            const peers = this.#ownCheckpointCbs.get(key) ?? new Map<ContestVote, () => void>();
+            peers.set(opts.owner, opts.onCheckpointedByPeer);
+            this.#ownCheckpointCbs.set(key, peers);
+        }
         this.#background.enqueue([{ cid, bundle }]);
         this.#onStateChanged();
         return { bundle, encoded, cid };
@@ -2312,8 +2322,13 @@ class ContestEngine {
      * deferred check settled, in the checkpoint served to every peer. A withdrawal of our own
      * unsent vote, not an eviction: no `VoteEvictedError`.
      */
-    retractUnsent(cid: CID, encoded: Uint8Array): void {
+    retractUnsent(cid: CID, encoded: Uint8Array, owner: ContestVote | undefined): void {
         const key = cid.toString();
+        // Another ballot can keep the admission alive. This failed send is done either way.
+        if (owner) {
+            this.#ownPublishes.get(key)?.ballots.delete(owner);
+            this.#ownCheckpointCbs.get(key)?.delete(owner);
+        }
         const inFlight = this.#unsent.get(key);
         if (inFlight === undefined || !inFlight.delete(encoded) || inFlight.size > 0) return;
         this.#unsent.delete(key);
@@ -2753,8 +2768,11 @@ class ContestEngine {
                 peers.add(peerId);
                 added = true;
                 if (first) {
-                    this.#ownCheckpointCbs.get(key)?.(CID.parse(key));
+                    const waiting = this.#ownCheckpointCbs.get(key);
                     this.#ownCheckpointCbs.delete(key);
+                    if (waiting) {
+                        for (const notify of waiting.values()) this.#notifyBallot(notify);
+                    }
                 }
             }
         }
@@ -3062,6 +3080,7 @@ class ContestVotePublication implements ContestVote {
             await this.#engine.join();
             this.#setState("signing");
             const { bundle, encoded, cid } = await this.#engine.signVote([...this.votes], this.signer, {
+                owner: this,
                 namesSettled,
                 // The positive counterparts of `onEvicted`: our own deferred checks settling
                 // clean, then a peer serving the bundle back to us in its checkpoint. Both
@@ -3097,7 +3116,7 @@ class ContestVotePublication implements ContestVote {
         } catch (error) {
             // Signed and admitted, but never broadcast: a "failed" vote must not stay counted
             // here or, once verified, be served to peers (see ContestEngine.retractUnsent).
-            if (unsent !== undefined) this.#engine.retractUnsent(unsent.cid, unsent.encoded);
+            if (unsent !== undefined) this.#engine.retractUnsent(unsent.cid, unsent.encoded, this.#isCurrent(attempt) ? this : undefined);
             // Same scoping: two overlapping `publish()` calls are a misuse, but the loser's
             // rejection belongs to ITS caller (it is rethrown), not to the state machine a
             // later attempt now owns.
