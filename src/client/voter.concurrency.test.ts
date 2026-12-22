@@ -138,6 +138,65 @@ function tieReadChains(): { chains: ChainClientFactory; fail: (on: boolean) => v
     };
 }
 
+describe("a heartbeat belongs to the join that armed it", () => {
+    const interval = 600_000;
+
+    it.each(["stop", "destroy", "rejoin"])("does not send a root still encoding at %s", async (transition) => {
+        vi.useFakeTimers();
+        const random = vi.spyOn(Math, "random").mockReturnValue(0.5); // no heartbeat jitter
+        try {
+            const node = recordingHelia();
+            const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            await contest.update();
+            const put = node.parkNextPut();
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(put.parked()).toBe(true);
+
+            if (transition === "destroy") await voter.destroy();
+            else await contest.stop();
+            if (transition === "rejoin") await contest.update();
+            put.release();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(node.broadcasts).toEqual([]);
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(node.broadcasts).toEqual(transition === "rejoin" ? [contest.topic] : []);
+            if (transition !== "destroy") await voter.destroy();
+        } finally {
+            random.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it("a publish settling after rejoin does not arm a second heartbeat", async () => {
+        vi.useFakeTimers();
+        const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+        try {
+            let release!: () => void;
+            const pending = new Promise<void>((resolve) => (release = resolve));
+            const node = recordingHelia(async () => {
+                await pending;
+                return {};
+            });
+            const voter = new PubsubVoter({ dataPath: false, helia: node.helia, chains: stubChains() });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            await contest.update();
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(node.broadcasts).toEqual([contest.topic]);
+
+            await contest.stop();
+            await contest.update();
+            release();
+            await vi.advanceTimersByTimeAsync(interval);
+            expect(node.broadcasts).toEqual([contest.topic, contest.topic]);
+            await voter.destroy();
+        } finally {
+            random.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+});
+
 describe("join/leave transitions never interleave", () => {
     it("concurrent updates both wait for the initial tally", async () => {
         const node = recordingHelia();

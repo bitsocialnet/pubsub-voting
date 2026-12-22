@@ -2844,10 +2844,11 @@ class ContestEngine {
     #armHeartbeat(): void {
         const delay = HEARTBEAT_INTERVAL_MS * (0.75 + Math.random() * 0.5);
         const timer = setTimeout(() => {
-            void this.#heartbeatTick()
+            void this.#heartbeatTick(timer)
                 .catch(() => {}) // transient publish/encode failure — next interval retries
                 .finally(() => {
-                    if (this.#heartbeatTimer !== undefined) this.#armHeartbeat();
+                    // A rejoin already armed its own timer while this tick was awaiting I/O.
+                    if (this.#heartbeatTimer === timer) this.#armHeartbeat();
                 });
         }, delay);
         // Don't hold a Node process open; no-op in the browser.
@@ -2855,7 +2856,7 @@ class ContestEngine {
         this.#heartbeatTimer = timer;
     }
 
-    async #heartbeatTick(): Promise<void> {
+    async #heartbeatTick(timer: ReturnType<typeof setTimeout>): Promise<void> {
         // Age the state out on the heartbeat cadence, not only on reads: a bundle can decay with
         // no message arriving, and until now nothing on a quiet node refreshed the bucket or ran
         // the prune, so decayed bundles stayed in memory, in the snapshot and in the served
@@ -2868,6 +2869,7 @@ class ContestEngine {
         if (this.#crdt.nodeCount() > 0) {
             try {
                 await this.#refreshBucket({ maxAgeMs: HEARTBEAT_INTERVAL_MS });
+                if (this.#heartbeatTimer !== timer) return;
                 pruned = await this.#pruneDecayed();
             } catch {
                 // A head-read outage must not stop the heartbeat; the next tick retries, and
@@ -2875,13 +2877,17 @@ class ContestEngine {
             }
             if (pruned > 0) this.#onStateChanged(); // re-encode, re-snapshot, re-announce, retally
         }
+        if (this.#heartbeatTimer !== timer) return;
         // A root heard (or published) this interval matched the OLD winner-set; a prune that
         // changed it is a change the topic has not carried yet, so it is not suppressible.
         const suppressed = pruned === 0 && (this.#heardMatchingRoot || this.#publishedRootThisInterval);
         this.#heardMatchingRoot = false;
         this.#publishedRootThisInterval = false;
         if (suppressed) return;
-        await this.#transport?.publishRootRecord(await this.rootRecord());
+        // Resolve the record before looking up the transport. A leave during the encode
+        // invalidates this tick even if the contest has already rejoined.
+        const record = await this.rootRecord();
+        if (this.#heartbeatTimer === timer) await this.#transport?.publishRootRecord(record);
     }
 }
 
