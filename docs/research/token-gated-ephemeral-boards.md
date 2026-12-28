@@ -212,9 +212,9 @@ consensus rule.
 
 Two alternatives remain worth comparing:
 
-- **Hold-duration rule:** require the threshold both at the message's pinned block and one live
-  window earlier. This fits a rolling window, but imposes a waiting period and requires archive RPC
-  depth.
+- **Hold-duration rule.** A rolling window requires evidence of holding during the interval.
+  Sampling only the pinned block and one live window earlier misses repeated transfers, as
+  [the voting test vector](../../src/crdt/amplification.test.ts) demonstrates.
 - **Asset-keyed state:** key state by the scarce asset rather than the wallet. This can work for
   NFTs if the token ID is declared and signed, but it does not generalize naturally to fungible
   balances.

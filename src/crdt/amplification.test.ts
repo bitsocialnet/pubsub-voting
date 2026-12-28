@@ -32,7 +32,7 @@ import type { Vote, VotesBundle } from "../schema/votes.js";
  * contract that does not declare its tokens locked (#27). For a fungible balance that fix does
  * not exist — a balance cannot be soulbound and has no token id to key LWW by — so
  * `erc20-balance` stays unregistered until a hold-duration guard ships (#28); the last test here
- * pins that the guard's predicate is what closes it.
+ * shows why sampling only the endpoints is insufficient.
  *
  * These vectors describe behaviour that is CORRECT for the CRDT (it is trust-neutral storage,
  * and each bundle is valid). They exist so that registering a transferable gate breaks a test
@@ -193,28 +193,34 @@ describe("Sybil amplification: one fungible balance, N concurrent votes (#28)", 
         expect(c.current(FIRST + VOTE_EXPIRY_BUCKETS)).toHaveLength(3);
     });
 
-    it("neither ERC-5192 fix applies: a balance cannot be soulbound, and has no token id to key LWW by", async () => {
-        // The NFT fix is an assertion on the CONTRACT — there is no equivalent for a fungible
-        // balance, so nothing in `erc20-balance`'s option surface can express it. What closes it
-        // is a HOLD-DURATION guard, evaluated here as the two reads it would make: `min` at the
-        // pinned block AND at `pinned − voteExpiryBuckets × blocksPerBucket`. With hold window
-        // H >= expiry window E, two live votes would require both wallets to have held the
-        // balance at the earlier block simultaneously — i.e. actually owning 2×.
-        const holdWindowBlocks = VOTE_EXPIRY_BUCKETS * BLOCKS_PER_BUCKET;
-        const meetsGuard = async (wallet: string, bucket: number): Promise<boolean> => {
-            const pinned = sampleBlock(bucket);
-            const now = await erc20Balance.evaluate({ options, wallet: { address: wallet, sampleBlock: pinned }, ctx: ctxAt(chain) });
-            const then = await erc20Balance.evaluate({
-                options,
-                wallet: { address: wallet, sampleBlock: Math.max(0, pinned - holdWindowBlocks) },
-                ctx: ctxAt(chain)
-            });
-            return scoreOrZero(now) > 0n && scoreOrZero(then) > 0n;
-        };
-        // A held the balance for the whole window; B and C acquired it inside the window and fail
-        // their own `pinned − H` read — which is what collapses three votes back to one.
-        expect(await meetsGuard(WALLET_A, FIRST)).toBe(true);
-        expect(await meetsGuard(WALLET_B, FIRST + 1)).toBe(false);
-        expect(await meetsGuard(WALLET_C, FIRST + 2)).toBe(false);
+    // The proposed shortcut samples the minimum at the two ends of one expiry window.
+    const meetsEndpointChecks = async (history: ChainClient, wallet: string, bucket: number): Promise<boolean> => {
+        const ctx = ctxAt(history);
+        const now = await erc20Balance.evaluate({ options, wallet: at(wallet, bucket), ctx });
+        const then = await erc20Balance.evaluate({ options, wallet: at(wallet, bucket - VOTE_EXPIRY_BUCKETS), ctx });
+        return scoreOrZero(now) > 0n && scoreOrZero(then) > 0n;
+    };
+
+    it("a one-way transfer fails the new holder's earlier balance check", async () => {
+        expect(await meetsEndpointChecks(chain, WALLET_A, FIRST)).toBe(true);
+        expect(await meetsEndpointChecks(chain, WALLET_B, FIRST + 1)).toBe(false);
+        expect(await meetsEndpointChecks(chain, WALLET_C, FIRST + 2)).toBe(false);
+    });
+
+    it("a repeated transfer passes both endpoint checks for two simultaneous voters", async () => {
+        // Only one wallet holds the balance at a time. A holds it at 280 and 1000, B at
+        // 281 and 1001. Both pairs of reads are a full expiry window apart.
+        const history = movingAssetChain(
+            (block) => {
+                const bucket = bucketMath.bucketForBlock(block);
+                return bucket <= FIRST - VOTE_EXPIRY_BUCKETS || bucket === FIRST ? WALLET_A : WALLET_B;
+            },
+            { amount: 100n * 10n ** 18n }
+        );
+        const c = crdt();
+        for (const [wallet, bucket] of [[WALLET_A, FIRST], [WALLET_B, FIRST + 1]] as const) {
+            if (await meetsEndpointChecks(history, wallet, bucket)) await c.add(ballot(wallet, bucket));
+        }
+        expect(c.current(FIRST + 1)).toHaveLength(2);
     });
 });
