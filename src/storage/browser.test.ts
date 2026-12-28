@@ -59,8 +59,8 @@ describe("mocked localforage failure and call tracking", () => {
         await store.setItem("a", 1);
         let resume!: () => void;
         const delayed = new Promise<void>((resolve) => (resume = resolve));
-        beforeDelete.set("pubsub-voting-" + cacheName, () => delayed);
-        beforeDelete.set("pubsub-voting-" + cacheName + "2", async () => {
+        beforeDelete.set("pubsub-voting-lru-v2-" + cacheName, () => delayed);
+        beforeDelete.set("pubsub-voting-lru-v2-" + cacheName + "2", async () => {
             throw new Error("failed delete");
         });
         const deletion = operation === "clear" ? store.clear() : store.removeItem("a");
@@ -85,7 +85,7 @@ describe("mocked localforage failure and call tracking", () => {
         await first.setItem("a", 1);
         await first.setItem("b", 2); // rotates: {a, b} retired, the second half is active
         await first.setItem("c", 3);
-        beforeDelete.set(`pubsub-voting-${cacheName}`, () => new Promise<void>(() => {}));
+        beforeDelete.set(`pubsub-voting-lru-v2-${cacheName}`, () => new Promise<void>(() => {}));
         void first.setItem("d", 4); // fills {c, d} and rotates back, but the clear of {a, b} never lands
         await new Promise((resolve) => setTimeout(resolve, 0));
         beforeDelete.clear();

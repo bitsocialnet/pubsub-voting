@@ -322,7 +322,7 @@ const voter = new PubsubVoter({ helia, chains });
 await voter.destroy();   // terminal: leave all topics, unregister the responder, forbid reuse
 ```
 
-In browsers with Web Locks, tabs coordinate rotations of the gate and name caches in IndexedDB. Without Web Locks, each storage instance serializes its own writes. Separate tabs can then evict each other's cached reads early.
+When upgrading from 0.8.3 or earlier, browsers keep their saved vote checkpoints and rebuild the gate and name caches on first use. This keeps older tabs from clearing entries written by newer ones. In browsers with Web Locks, tabs coordinate rotations of those caches in IndexedDB. Without Web Locks, each storage instance serializes its own writes. Separate tabs can then evict each other's cached reads early.
 
 ### Pure helpers (no node, no network)
 

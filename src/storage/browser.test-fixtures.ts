@@ -91,6 +91,26 @@ export function browserStorageTests(): void {
             expect(await store.keys()).toEqual(["c"]);
         });
 
+        it("isolates rotations by older tabs which do not use locks or role records", async () => {
+            const cacheName = cacheNameForTest();
+            const legacy = localForage.createInstance({ name: "pubsub-voting-" + cacheName });
+            const legacy2 = localForage.createInstance({ name: "pubsub-voting-" + cacheName + "2" });
+            const reload = () => makeStorage({ dataPath: undefined }).openLru({ cacheName, maxItems: 2 });
+            const store = reload();
+            await store.setItem("a", 1);
+            await store.setItem("b", 2);
+            await store.setItem("c", 3);
+            // A pre-lock tab can clear both halves without updating the role record.
+            await legacy.clear();
+            await legacy2.clear();
+            await legacy.setItem("c", 0);
+            const fresh = reload();
+            expect((await fresh.keys()).sort()).toEqual(["a", "b", "c"]);
+            expect(await fresh.getItem("c")).toBe(3);
+            await fresh.clear();
+            expect(await legacy.getItem("c")).toBe(0);
+        });
+
         it("keeps the half the last rotation made active across a reload, even after a purge shrank the retired one", async () => {
             // Sizes alone cannot tell the halves apart: right after a rotation the retired half sits
             // at maxItems, but the expiry purge removes keys from both halves, so on reload it can be

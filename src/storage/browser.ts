@@ -11,22 +11,18 @@ async function finishWrites(writes: Promise<unknown>[]): Promise<void> {
     if (failure) throw failure.reason;
 }
 
-async function openHalves(name: string, maxItems: number) {
+function openHalves(name: string) {
     const first = localForage.createInstance({ name });
     const second = localForage.createInstance({ name: name + "2" });
     const roles = localForage.createInstance({ name: LRU_ROLES_DATABASE });
-    const [size1, size2] = await Promise.all([first.length(), second.length()]);
-    // Recover older caches with no role record using pkc-js's size heuristic. After
-    // a rotation, expiry purges can shrink the retired half, so the record takes priority.
-    const initial = (size1 >= size2 && size1 !== maxItems) || size2 === maxItems;
-    return { first, second, roles, initial };
+    return { first, second, roles };
 }
 
 /**
  * The browser backend, swapped in for storage/node.ts by the package.json `browser` field
  * remap (same mechanism pkc-js uses for its whole runtime tree, scoped here to one module).
  * It is a port of pkc-js's localforage-lru (runtime/browser/localforage-lru.ts): two
- * IndexedDB databases per named cache (`pubsub-voting-{cacheName}` and `…2`) with round-robin
+ * IndexedDB databases per named cache (`pubsub-voting-lru-v2-{cacheName}` and `…2`) with round-robin
  * eviction — writes fill the active database, and when it reaches `maxItems` the databases
  * swap roles and the new active one is cleared, so at most the oldest half of entries drops
  * at once. A read hit in the inactive database promotes the entry to the active one, which is
@@ -46,21 +42,22 @@ class LocalForageLruStorage implements LruStorage {
     #reading: Promise<{ active: LocalForage; inactive: LocalForage }> | undefined;
 
     constructor(opts: { cacheName: string; maxItems: number }) {
-        this.#name = `pubsub-voting-${opts.cacheName}`;
+        // Older tabs can rotate or clear a half without taking the lock or updating
+        // its role. Only the two disposable caches change names. Snapshots stay shared.
+        this.#name = `pubsub-voting-lru-v2-${opts.cacheName}`;
         this.#maxItems = opts.maxItems;
     }
 
     #init() {
-        return (this.#initialized ??= openHalves(this.#name, this.#maxItems));
+        return (this.#initialized ??= openHalves(this.#name));
     }
 
     async #current() {
-        const { first, second, roles, initial } = await this.#init();
+        const { first, second, roles } = this.#init();
         // Another tab can have rotated since our last operation. A writer reads the role,
         // writes the value and, if full, commits the rotation under one origin-wide lock.
-        const marked = await roles.getItem<string>(this.#name);
-        const firstActive = marked === this.#name || marked === this.#name + "2" ? marked === this.#name : initial;
-        const [active, inactive] = firstActive ? [first, second] : [second, first];
+        const secondActive = (await roles.getItem<boolean>(this.#name)) === true;
+        const [active, inactive] = secondActive ? [second, first] : [first, second];
         return { active, inactive, first, roles };
     }
 
@@ -80,7 +77,7 @@ class LocalForageLruStorage implements LruStorage {
             // the clear lands, or the oldest half may appear to be the newest on reload.
             await inactive.clear();
             [active, inactive] = [inactive, active];
-            await db.roles.setItem(this.#name, active === db.first ? this.#name : this.#name + "2");
+            await db.roles.setItem(this.#name, active !== db.first);
         }
     }
 
@@ -130,20 +127,20 @@ class LocalForageLruStorage implements LruStorage {
 
     removeItem(key: string): Promise<void> {
         return this.#write(async () => {
-            const { first, second } = await this.#init();
+            const { first, second } = this.#init();
             await finishWrites([first.removeItem(key), second.removeItem(key)]);
         });
     }
 
     async keys(): Promise<string[]> {
-        const { first, second } = await this.#init();
+        const { first, second } = this.#init();
         const [keys1, keys2] = await Promise.all([first.keys(), second.keys()]);
         return [...new Set([...keys1, ...keys2])];
     }
 
     clear(): Promise<void> {
         return this.#write(async () => {
-            const { first, second } = await this.#init();
+            const { first, second } = this.#init();
             await finishWrites([first.clear(), second.clear()]);
         });
     }
