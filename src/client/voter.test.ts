@@ -38,9 +38,11 @@ import {
     VoteEvictedError,
     VoterDestroyedError
 } from "../errors.js";
-import { topicFor } from "../topic.js";
+import { topicFor, criteriaCid } from "../topic.js";
 import { blockForBytes, encodeCheckpoint } from "../checkpoint/codec.js";
 import { bundleCidForBytes, encodeBundle } from "../crdt/codec.js";
+import { ballotTypedData, EIP712_SIGNATURE_TYPE } from "../signer/eip712.js";
+import { privateKeyToAccount } from "viem/accounts";
 import {
     bizCriteria,
     bizGateRef,
@@ -391,7 +393,9 @@ describe("Contest read view + tally", () => {
         await vi.waitFor(async () => expect((await contest.getTally()).ranking[0]?.chainVerified).toBe(true));
     });
 
-    it("serves a later session's gate check from the persisted store: zero chain reads on restart", async () => {
+    it.each([0, 1])("reuses a persisted head check only in its original minute (restart +%i min)", async (minutes) => {
+        const firstMinute = 1_800_000_000_000;
+        vi.useFakeTimers({ toFake: ["Date"], now: firstMinute });
         const { mkdtempSync } = await import("node:fs");
         const { tmpdir } = await import("node:os");
         const { join } = await import("node:path");
@@ -418,14 +422,14 @@ describe("Contest read view + tally", () => {
         expect(first.gateReads()).toBe(2); // the gate's ERC-5192 lock probe + the wallet's balanceOf
         await voterA.destroy();
 
-        // Session 2 (a restart): same wallet, same bucket, same criteria — the gate score is a
-        // pure function of pinned historical state, so it comes from the store, not the chain.
+        // A restart in the next minute needs fresh head reads even in the same voting bucket.
+        vi.setSystemTime(firstMinute + minutes * 60_000);
         const second = countingChains();
         const voterB = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: second.chains });
         await (await voterB.createContestVote({ criteria: bizCriteria(), votes: VOTE, signer: fakeSigner() })).publish();
         const contestB = await voterB.createContest({ criteria: bizCriteria() });
         await vi.waitFor(async () => expect((await contestB.getTally()).ranking[0]?.chainVerified).toBe(true));
-        expect(second.gateReads()).toBe(0);
+        expect(second.gateReads()).toBe(minutes === 0 ? 0 : 2);
         await voterB.destroy();
     });
 
@@ -900,7 +904,11 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         return { chains: () => client as unknown as ChainClient, gateReads: () => gateReads };
     };
 
-    it("restores the persisted checkpoint at join: a seeder restart with no other peer online keeps the tally (issue #14)", async () => {
+    it("restores the persisted checkpoint at join: a seeder restart with no other peer online keeps the tally (issue #14)", async ({ onTestFinished }) => {
+        vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
+        onTestFinished(() => {
+            vi.useRealTimers();
+        });
         const dataPath = await tempDataPath();
         const signer = realSigner(); // the restore re-runs verifyOffline, so the signature must recover
 
@@ -1016,6 +1024,79 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         release();
         await voter.destroy();
     });
+
+    it.each(["success", "transient failure", "later timer skips", "later vote settles"] as const)(
+        "drains the pending snapshot before closing the store (%s)",
+        async (scenario) => {
+            const dataPath = await tempDataPath();
+            const criteria = bizCriteria();
+            const helia = fakeHelia();
+            const client = stubChains()({ chainId: criteria.bucketChainId })!;
+            const voter = new PubsubVoter({ dataPath, helia, chains: () => client });
+            let resumeWrite!: () => void;
+            const writing = new Promise<void>((resolve) => (resumeWrite = resolve));
+            let resumeGate!: () => void;
+            const checking = new Promise<void>((resolve) => (resumeGate = resolve));
+            vi.useFakeTimers();
+            try {
+                const contest = await voter.createContest({ criteria });
+                const publish = async (signer: VoteSigner) => {
+                    const ballot = await voter.createContestVote({ criteria, votes: VOTE, signer });
+                    const { cid } = await ballot.publish();
+                    await vi.advanceTimersByTimeAsync(0);
+                    return cid;
+                };
+                expect(contest.checksFor(await publish(realSigner()))?.chainVerified).toBe(true);
+                // The debounce timer has fired but its checkpoint encode has not landed.
+                const save = helia.blockstore.put.bind(helia.blockstore);
+                const put = vi.spyOn(helia.blockstore, "put").mockImplementationOnce(async (...args) => {
+                    await writing;
+                    if (scenario === "transient failure") throw new Error("transient checkpoint write failure");
+                    return save(...args);
+                });
+                await vi.advanceTimersByTimeAsync(10_000);
+                expect(put).toHaveBeenCalledOnce();
+
+                let second: CID | undefined;
+                if (scenario === "later timer skips" || scenario === "later vote settles") {
+                    vi.spyOn(client, "readContract").mockImplementation(async () => {
+                        await checking;
+                        return 1n;
+                    });
+                    second = await publish(realSigner(SECOND_TEST_PRIVATE_KEY));
+                    await vi.advanceTimersByTimeAsync(10_000);
+                    expect(contest.checksFor(second)?.chainVerified).toBe(false);
+                }
+
+                const closed = vi.fn();
+                const closing = voter.destroy().then(closed);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(closed).not.toHaveBeenCalled();
+                if (second && scenario === "later vote settles") {
+                    resumeGate();
+                    await vi.advanceTimersByTimeAsync(0);
+                    expect(contest.checksFor(second)?.chainVerified).toBe(true);
+                }
+                resumeWrite();
+                await closing;
+            } finally {
+                resumeWrite();
+                resumeGate();
+                vi.useRealTimers();
+                await voter.destroy();
+            }
+
+            // Reopen with an empty blockstore and no peers. Only the persisted snapshot remains.
+            const reader = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: stubChains() });
+            try {
+                const restored = await reader.createContest({ criteria });
+                await restored.update();
+                expect(restored.tally?.ranking[0]?.weight).toBe(scenario === "later vote settles" ? 2n : 1n);
+            } finally {
+                await reader.destroy();
+            }
+        }
+    );
 
     /**
      * A chain client whose head read fails on demand — the production shape of issue #45's
@@ -2242,6 +2323,119 @@ describe("root-record fetch protocol", () => {
     });
 });
 
+describe("cold-join chase: a pulled checkpoint is re-verified per bundle, never trusted", () => {
+    // Two anvil/hardhat wallets signing REAL EIP-712 ballots, voting for different communities so
+    // each wallet's fate is visible as its own tally row. The serving peer is honest about the
+    // bytes (both bundles pass the offline checks) — what it cannot do is make OUR gate say yes.
+    const GOOD_WALLET = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+    const BAD_WALLET = privateKeyToAccount("0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a");
+
+    /** A genuinely-signed one-vote ballot at block 10 (bucket 0 — live against head 43200, expiry 30). */
+    async function signedBundle(wallet: typeof GOOD_WALLET, publicKey: string) {
+        const votes = [{ community: { publicKey }, vote: 1 }];
+        const cid = await criteriaCid(bizCriteria());
+        const typedData = ballotTypedData({ criteriaCid: cid.bytes, chainId: 8453, votes, blockNumber: 10 });
+        return { address: wallet.address, votes, blockNumber: 10, signature: { signature: await wallet.signTypedData(typedData), type: EIP712_SIGNATURE_TYPE } };
+    }
+
+    /** Our chain view: `zeroFor` holds no Pass, everyone else holds one (at head AND at the pinned block). */
+    function gateChains(zeroFor: string, ready: Promise<void>): ChainClientFactory {
+        const client = {
+            getBlockNumber: async () => 43200n,
+            getBlock: async () => ({ hash: `0x${"11".repeat(32)}` }),
+            readContract: async ({ functionName, args }: { functionName?: string; args?: readonly unknown[] } = {}) => {
+                await ready;
+                return functionName === "supportsInterface" ? true : String(args?.[0] ?? "").toLowerCase() === zeroFor ? 0n : 1n;
+            }
+        };
+        return () => client as unknown as ChainClient;
+    }
+
+    it("counts both chased bundles provisionally, serves only the eligible one and evicts the other after grace", async () => {
+        vi.useFakeTimers();
+        try {
+            const bundles = [await signedBundle(GOOD_WALLET, VALID_KEY), await signedBundle(BAD_WALLET, OTHER_KEY)];
+            const { root, chunks, blocks } = await encodeCheckpoint(bundles);
+
+            // The seeder's blocks, served by content address: a chunk's bytes are what they hash
+            // to, so the peer cannot smuggle anything past `decodeCheckpoint` — but the bundles
+            // INSIDE them are just claims until this node reads the chain itself.
+            const served = new Map(blocks.map((block) => [block.cid.toString(), block.bytes]));
+            const blockstore = {
+                get: async (cid: CID) => {
+                    const bytes = served.get(cid.toString());
+                    if (bytes === undefined) throw new Error("no block");
+                    return bytes;
+                },
+                put: async (cid: CID, bytes: Uint8Array) => {
+                    served.set(cid.toString(), bytes);
+                    return cid;
+                },
+                has: async (cid: CID) => served.has(cid.toString())
+            };
+            let topic = ""; // filled from the contest below; the fixture reads `records` per request
+            const record: FetchRootRecord = { version: ROOT_RECORD_VERSION, root, chunks, count: 2, sizeBytes: 200 };
+            const pubsub: PubsubService = {
+                publish: async () => ({}),
+                subscribe: () => {},
+                unsubscribe: () => {},
+                getSubscribers: () => [{ toString: () => "seeder" }] as unknown as ReturnType<PubsubService["getSubscribers"]>,
+                addEventListener: () => {},
+                removeEventListener: () => {},
+                topicValidators: new Map()
+            };
+            const helia = {
+                libp2p: { services: { pubsub, fetch: rootFetchService({ records: () => ({ [topic]: record }) }) } },
+                blockstore
+            } as unknown as HeliaInstance;
+
+            let release!: () => void;
+            const ready = new Promise<void>((resolve) => (release = resolve));
+            const voter = new PubsubVoter({ dataPath: false, helia, chains: gateChains(BAD_WALLET.address.toLowerCase(), ready) });
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            topic = contest.topic;
+            const asRootRecord = contest as unknown as { rootRecord(): Promise<{ count: number }> };
+            await contest.update(); // the join fires the cold-start pull, which chases the served root
+
+            // Both bundles are admitted on the OFFLINE checks alone and counted immediately — the
+            // cold join renders before any chain read. Neither row is `chainVerified` yet: the
+            // peer's word bought admission, not verification.
+            await vi.waitFor(async () => expect((await contest.getTally()).ranking).toHaveLength(2));
+            const provisional = await contest.getTally();
+            expect(provisional.ranking.map((row) => row.chainVerified)).toEqual([false, false]);
+            expect((await asRootRecord.rootRecord()).count).toBe(0);
+            release();
+
+            // The gate read lands: our chain admits the good wallet, and NEVER the bad one.
+            await vi.waitFor(async () => {
+                const tally = await contest.getTally();
+                expect(tally.ranking.find((row) => row.community.publicKey === VALID_KEY)?.chainVerified).toBe(true);
+            });
+            const settled = await contest.getTally();
+            expect(settled.ranking.find((row) => row.community.publicKey === OTHER_KEY)?.chainVerified).toBe(false);
+            // ...and while that one is unsettled it is counted LOCALLY but withheld from what we
+            // serve: the checkpoint encoder takes only fully verified bundles, so a relayer passes
+            // on what it verified, never what it was handed (the three-node relay test's e2e
+            // property, here at the unit level).
+            expect(settled.ranking).toHaveLength(2);
+            expect((await asRootRecord.rootRecord()).count).toBe(1);
+
+            // The v1 gate blames its `0n` on nobody, so the bundle is held and re-examined; only
+            // once the grace window closes is it dropped — uncached, so a re-publish is judged fresh.
+            await vi.advanceTimersByTimeAsync(GATE_GRACE_MS + GATE_RETRY_MS * 2);
+            const final = await contest.getTally();
+            expect(final.ranking).toHaveLength(1);
+            expect(final.ranking[0]?.community.publicKey).toBe(VALID_KEY);
+            expect(final.ranking[0]?.weight).toBe(1n);
+            // Now that nothing is pending, the surviving bundle — and only it — is served onward.
+            expect((await asRootRecord.rootRecord()).count).toBe(1);
+            await voter.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
 describe("provider-record announcer (httpRouterUrls)", () => {
     afterEach(() => {
         vi.unstubAllGlobals();
@@ -2336,6 +2530,78 @@ describe("provider-record announcer (httpRouterUrls)", () => {
             expect(Keys).toHaveLength(3);
         }
         await voter.stop();
+    });
+
+    it("limits a 65-contest directory to one in-flight PUT per router, including the second batch", async () => {
+        const h = announcerHarness();
+        const routers = Array.from({ length: 5 }, (_, i) => `http://router-${i}.example`);
+        const voter = new PubsubVoter({ dataPath: false, helia: h.helia, chains: stubChains(), httpRouterUrls: routers });
+        let release!: () => void;
+        const blocked = new Promise<void>((resolve) => (release = resolve));
+        h.fetchSpy.mockImplementation(async () => {
+            await blocked;
+            return new Response("{}", { status: 200 });
+        });
+        try {
+            const signer = realSigner();
+            const contests = await Promise.all(Array.from({ length: 65 }, async (_, i) => {
+                const criteria = { ...bizCriteria(), contestId: `board-${i}` };
+                const contest = await voter.createContest({ criteria });
+                await contest.update();
+                await (await voter.createContestVote({ criteria, votes: VOTE, signer })).publish();
+                return contest;
+            }));
+            await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+            expect(h.fetchSpy).toHaveBeenCalledTimes(5);
+            expect(new Set(h.bodies().map((put) => put.url))).toHaveLength(5);
+            release();
+            await vi.advanceTimersByTimeAsync(0);
+            const puts = h.bodies();
+            // The signature binds each contest, so each has a distinct chunk and root.
+            expect(puts).toHaveLength(10);
+            for (const router of routers) {
+                const batches = puts.filter((p) => p.url === router + "/routing/v1/providers/");
+                const keys = batches.flatMap((p) => p.body.Providers[0]!.Payload.Keys);
+                expect(batches).toHaveLength(2);
+                for (const batch of batches) {
+                    expect(batch.body.Providers[0]!.Payload.Keys.length).toBeLessThanOrEqual(100);
+                    expect(verifyProvidersBody(batch.raw)).toEqual({ valid: true });
+                }
+                expect(new Set(keys)).toHaveLength(65 * 3);
+                expect(keys).toEqual(expect.arrayContaining(contests.map((contest) => contest.topic.slice(TOPIC_PREFIX.length))));
+            }
+        } finally {
+            release();
+            await voter.destroy();
+        }
+    });
+
+    it("reports the fetch cause code on every joined contest without copying the nested message", async () => {
+        const h = announcerHarness();
+        const cause = Object.assign(new Error("private diagnostic detail"), { code: "ETIMEDOUT" });
+        const failure = new TypeError("fetch failed", { cause });
+        h.fetchSpy.mockRejectedValue(failure);
+        const voter = new PubsubVoter({ dataPath: false, helia: h.helia, chains: stubChains(), httpRouterUrls: ["http://router.example"] });
+        try {
+            const reports = [vi.fn(), vi.fn()];
+            for (const [i, report] of reports.entries()) {
+                const contest = await voter.createContest({ criteria: { ...bizCriteria(), contestId: `board-${i}` } });
+                contest.on("error", report);
+                await contest.update();
+            }
+            await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+            expect(h.fetchSpy).toHaveBeenCalledOnce();
+            for (const report of reports) {
+                expect(report).toHaveBeenCalledOnce();
+                expect(report).toHaveBeenCalledWith(expect.objectContaining({
+                    message: expect.stringContaining("fetch failed (ETIMEDOUT)"),
+                    cause: failure
+                }));
+                expect(String(report.mock.calls[0]?.[0])).not.toContain("private diagnostic detail");
+            }
+        } finally {
+            await voter.destroy();
+        }
     });
 
     it("a local publish (checkpoint change) triggers a debounced re-announce", async () => {
@@ -3758,6 +4024,69 @@ describe("publisher verification states", () => {
         expect(vote.publishingState).toBe("verified-by-peer");
         await contest.stop();
         vi.useRealTimers();
+    });
+
+    it.each(["accept", "evict"] as const)("isolates throwing listeners while settling a ballot (%s)", async (outcome) => {
+        vi.useFakeTimers();
+        const voter = new PubsubVoter({
+            dataPath: false, helia: fakeHelia(), chains: stubChains({ balance: outcome === "accept" ? 1n : 0n })
+        });
+        try {
+            const criteria = bizCriteria();
+            const contest = await voter.createContest({ criteria });
+            const ballot = await voter.createContestVote({ criteria, votes: VOTE, signer: realSigner() });
+            const state = outcome === "accept" ? "verified-locally" : "failed";
+            const stateError = new Error("state observer failed");
+            const voteError = new Error("vote error observer failed");
+            const reported: unknown[] = [];
+            const states: PublishingState[] = [];
+            const errors: unknown[] = [];
+            contest.on("error", () => { throw new Error("contest error observer failed"); });
+            contest.on("error", (e) => reported.push(e));
+            ballot.on("publishingstatechange", (s) => { if (s === state) throw stateError; });
+            ballot.on("publishingstatechange", (s) => states.push(s));
+            ballot.on("error", () => { throw voteError; });
+            ballot.on("error", (e) => errors.push(e));
+
+            await contest.update();
+            const { cid } = await ballot.publish();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(contest.tally?.ranking).toHaveLength(1);
+            if (outcome === "evict") await vi.advanceTimersByTimeAsync(GATE_GRACE_MS + GATE_RETRY_MS * 2);
+            expect(contest.tally?.ranking).toHaveLength(outcome === "accept" ? 1 : 0);
+            expect(contest.checksFor(cid)?.chainVerified).toBe(outcome === "accept" ? true : undefined);
+            expect(states.at(-1)).toBe(state);
+            expect(reported).toContain(stateError);
+            if (outcome === "accept") {
+                expect(contest.tally?.ranking[0]?.chainVerified).toBe(true);
+                expect(errors).toEqual([]);
+                expect(reported).toEqual([stateError]);
+            } else {
+                expect(errors).toEqual([expect.any(VoteEvictedError)]);
+                expect(reported).toEqual([stateError, voteError, errors[0]]);
+            }
+        } finally {
+            await voter.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("reports a throwing update listener without interrupting the next observer or rejecting update()", async () => {
+        const voter = new PubsubVoter({ dataPath: false, helia: fakeHelia(), chains: stubChains() });
+        try {
+            const contest = await voter.createContest({ criteria: bizCriteria() });
+            const error = new Error("render failed");
+            const observed = vi.fn();
+            const report = vi.fn();
+            contest.on("update", () => { throw error; });
+            contest.on("update", observed);
+            contest.on("error", report);
+            await contest.update();
+            expect(observed).toHaveBeenCalledOnce();
+            expect(report).toHaveBeenCalledWith(error);
+        } finally {
+            await voter.destroy();
+        }
     });
 
     it.each(["accept", "evict"] as const)("reports the shared verdict to both ballots with the same CID (%s)", async (outcome) => {

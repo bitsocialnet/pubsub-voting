@@ -59,10 +59,10 @@ if (!ROOT || !fs.existsSync(path.join(ROOT, "package.json"))) {
     );
     process.exit(1);
 }
-// Playwright lives in the pkc-js checkout (same pattern as coldstart-bench.mjs); fall back
-// to a local install if there is one.
-const PLAYWRIGHT_FROM = process.env.PLAYWRIGHT_FROM || "/home/user2/Nextcloud/projects/plebbit/pkc-js";
-const require = createRequire(path.join(PLAYWRIGHT_FROM, "package.json"));
+// Use the pinned Playwright by default. Allow an external checkout for comparison.
+const require = createRequire(
+    process.env.PLAYWRIGHT_FROM ? path.resolve(process.env.PLAYWRIGHT_FROM, "package.json") : import.meta.url
+);
 const { chromium } = require("playwright");
 
 const LABEL = process.env.LABEL || "run";
@@ -208,11 +208,23 @@ async function round(n) {
     // A fresh profile per round is what makes this cold: pubsub-voting persists checkpoints
     // in IndexedDB and would otherwise restore the tally instead of pulling it.
     const userDataDir = fs.mkdtempSync(path.join(process.env.PROFILE_BASE || "/tmp", `cpubench-${LABEL}-${n}-`));
-    const CHROME_PATH = process.env.CHROME_PATH || "/home/user2/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome";
-    const context = await chromium.launchPersistentContext(userDataDir, {
-        headless: !process.env.HEADED,
-        executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined
-    });
+    const CHROME_PATH = process.env.CHROME_PATH;
+    let context;
+    try {
+        context = await chromium.launchPersistentContext(userDataDir, {
+            headless: !process.env.HEADED,
+            executablePath: CHROME_PATH || undefined
+        });
+        return await measureRound(n, context, userDataDir);
+    } finally {
+        // Also on a throw (no chrome pid found, a failed goto, a CDP error): never leave a
+        // browser running or a full Chromium profile behind.
+        await context?.close().catch(() => {});
+        try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    }
+}
+
+async function measureRound(n, context, userDataDir) {
     const rootPid = findChromePid(userDataDir);
     const page = context.pages()[0] ?? (await context.newPage());
     const session = await context.newCDPSession(page);
@@ -246,9 +258,6 @@ async function round(n) {
     const steadyMetrics = await metrics(session);
     const steadyCounts = await evalSafe();          // rate + histogram only
     const fetchEnd = await page.evaluate(FETCH_IN_PAGE).catch(() => undefined);
-
-    await context.close();
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
 
     const coldCpu = afterCold.cpuSec - base.cpuSec;
     const steadyCpu = afterSteady.cpuSec - afterCold.cpuSec;

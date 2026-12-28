@@ -50,7 +50,7 @@ describe("CommunitySchema", () => {
     });
 
     it("rejects a domain in the publicKey slot — identity must be the B58 key, not a re-pointable domain", () => {
-        expect(CommunitySchema.safeParse({ publicKey: "business.eth" }).success).toBe(false);
+        expect(CommunitySchema.safeParse({ publicKey: "business.bso" }).success).toBe(false);
     });
 
     it("rejects a non-decodable publicKey", () => {
@@ -63,7 +63,7 @@ describe("CommunitySchema", () => {
     });
 
     it("gates VoteSchema through the same community validation", () => {
-        expect(VoteSchema.safeParse({ community: { publicKey: "business.eth" }, vote: 1 }).success).toBe(false);
+        expect(VoteSchema.safeParse({ community: { publicKey: "business.bso" }, vote: 1 }).success).toBe(false);
         expect(VoteSchema.parse({ community: { publicKey: KEY }, vote: 1 })).toEqual({ community: { publicKey: KEY }, vote: 1 });
     });
 });

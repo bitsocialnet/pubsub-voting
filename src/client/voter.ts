@@ -1325,10 +1325,18 @@ class ContestEngine {
     #peerRoots = new Map<string, string>();
     /** The armed heartbeat timer (jittered; see {@link #armHeartbeat}), cleared by `leave()`. */
     #heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
-    /** A cancelled timer or one waiting for the chain still owes the leave flush a snapshot. */
+    /** A cancelled timer, interrupted refresh or change during the drain owes leave a snapshot. */
     #snapshotDue = false;
     /** The armed (debounced) snapshot-write timer; flushed by `leave()`. See {@link #writeSnapshot}. */
     #snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+    /**
+     * The writes that timer started, until each lands (the encode awaits chain and blockstore I/O).
+     * Once the timer has fired there is nothing armed for `leave()` to flush, so `leave()` waits
+     * for these instead: `PubsubVoter.destroy()` closes the store right after it returns. A set,
+     * not one slot: an encode can outlast the debounce, so the next timer's write can start (and
+     * even finish first) while an earlier one is still in flight.
+     */
+    readonly #snapshotWrites = new Set<Promise<void>>();
     /** Consecutive failed snapshot writes in the current run (see {@link SNAPSHOT_WRITE_ATTEMPTS}). */
     #snapshotWriteFailures = 0;
     /**
@@ -1563,16 +1571,12 @@ class ContestEngine {
         return checks !== undefined && checks.chainVerified && checks.nameResolved !== false;
     }
 
-    /** One ballot's host listener must not interrupt another ballot's verdict. */
-    #notifyBallot(notify: () => void): void {
+    /** Report a synchronous host exception without interrupting sibling listeners or settlement. */
+    notifyListener(notify: () => void): void {
         try {
             notify();
         } catch (error) {
-            try {
-                this.#emitError(error);
-            } catch {
-                // The contest's own error listener threw too. Keep delivering to the other ballots.
-            }
+            this.#emitError(error);
         }
     }
 
@@ -1587,7 +1591,7 @@ class ContestEngine {
             const pending = this.#ownPublishes.get(key);
             this.#ownPublishes.delete(key);
             if (pending) {
-                for (const { callbacks } of pending.ballots.values()) this.#notifyBallot(callbacks.onVerified);
+                for (const { callbacks } of pending.ballots.values()) callbacks.onVerified();
             }
         }
         this.#onStateChanged();
@@ -1612,7 +1616,7 @@ class ContestEngine {
             // send remains live. The contest still needs the original bundle's eviction.
             const error = new VoteEvictedError(pending.bundle, verdict);
             for (const { bundle, callbacks } of pending.ballots.values()) {
-                this.#notifyBallot(() => callbacks.onEvicted(bundle === pending.bundle ? error : new VoteEvictedError(bundle, verdict)));
+                callbacks.onEvicted(bundle === pending.bundle ? error : new VoteEvictedError(bundle, verdict));
             }
             this.#emitError(error);
         }
@@ -2260,15 +2264,18 @@ class ContestEngine {
         // Flush the debounced snapshot write so a clean shutdown persists the latest state
         // (still skipped if checks are pending, or a restore backlog is outstanding — the
         // stale-but-good snapshot stays put). `retry: false`: a failed flush must not arm a
-        // timer that outlives the join.
+        // timer that outlives the join. Writes the timer already started are not armed any
+        // more but may still be encoding. Drain them before taking the final snapshot.
+        // During the drain, retries and newly settled votes mark that flush due directly.
+        while (this.#snapshotWrites.size > 0) await Promise.all(this.#snapshotWrites);
         if (this.#snapshotTimer !== undefined) {
             clearTimeout(this.#snapshotTimer);
             this.#snapshotTimer = undefined;
             this.#snapshotDue = true;
         }
         if (this.#snapshotDue) {
-            this.#snapshotDue = false;
             await this.#writeSnapshot({ retry: false });
+            this.#snapshotDue = false;
         }
         // Drop the restore backlog with its timer: a re-join re-reads the blob (still on disk,
         // since the backlog suppressed every write that could have thinned it) and starts over.
@@ -2443,10 +2450,17 @@ class ContestEngine {
      * its refused broadcast's retraction) armed a timer that outlived the leave.
      */
     #scheduleSnapshotWrite(): void {
-        if (!this.#joined || this.#leaving || this.#snapshotTimer !== undefined) return;
+        if (!this.#joined || this.#snapshotTimer !== undefined) return;
+        if (this.#leaving) {
+            // A debounced write can still fail, or another vote verify, while leave()
+            // waits for the encoder. Hand the change to its flush without arming a timer.
+            this.#snapshotDue = true;
+            return;
+        }
         const timer = setTimeout(() => {
             this.#snapshotTimer = undefined;
-            void this.#writeSnapshot();
+            const write = this.#writeSnapshot().finally(() => this.#snapshotWrites.delete(write));
+            this.#snapshotWrites.add(write);
         }, SNAPSHOT_DEBOUNCE_MS);
         // Don't hold a Node process open; no-op in the browser.
         (timer as { unref?: () => void }).unref?.();
@@ -2893,7 +2907,7 @@ class ContestEngine {
                     const waiting = this.#ownCheckpointCbs.get(key);
                     this.#ownCheckpointCbs.delete(key);
                     if (waiting) {
-                        for (const notify of waiting.values()) this.#notifyBallot(notify);
+                        for (const notify of waiting.values()) notify();
                     }
                 }
             }
@@ -3014,10 +3028,17 @@ class ContestView implements Contest {
     #subscription: Promise<void> | undefined;
 
     readonly #onEngineUpdate = (): void => {
-        for (const cb of [...this.#updateCbs]) cb();
+        for (const cb of [...this.#updateCbs]) this.#engine.notifyListener(cb);
     };
     readonly #onEngineError = (error: unknown): void => {
-        for (const cb of [...this.#errorCbs]) cb(error);
+        for (const cb of [...this.#errorCbs]) {
+            try {
+                cb(error);
+            } catch {
+                // This is the final reporting channel. Re-emitting here would call the
+                // same failing listener recursively and hide the original error.
+            }
+        }
     };
 
     constructor(engine: ContestEngine) {
@@ -3182,12 +3203,12 @@ class ContestVotePublication implements ContestVote {
 
     #setState(state: PublishingState): void {
         this.#state = state;
-        for (const cb of [...this.#stateCbs]) cb(state);
+        for (const cb of [...this.#stateCbs]) this.#engine.notifyListener(() => cb(state));
     }
 
     #fail(error: unknown): void {
         this.#setState("failed");
-        for (const cb of [...this.#errorCbs]) cb(error);
+        for (const cb of [...this.#errorCbs]) this.#engine.notifyListener(() => cb(error));
     }
 
     async publish(): Promise<PublishOutcome> {
@@ -3261,6 +3282,15 @@ class ContestVotePublication implements ContestVote {
         if (event === "publishingstatechange") this.#stateCbs.push(cb as (state: PublishingState) => void);
         else if (event === "error") this.#errorCbs.push(cb as (error: unknown) => void);
     }
+}
+
+/** Node fetch wraps network failures in a generic TypeError. Include only the
+ * cause's short error code in the message, keeping the full cause for inspection. */
+function announceFailureMessage(error: unknown): string {
+    if (!(error instanceof Error)) return String(error);
+    const cause = error.cause;
+    const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+    return typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? `${error.message} (${code})` : error.message;
 }
 
 /**
@@ -3385,7 +3415,7 @@ export class PubsubVoter implements VoteClient {
                 // exactly like a healthy seeder that nobody can find.
                 onError: (url, error) => {
                     const announceError = new Error(
-                        `provider announce to router ${url} failed: ${error instanceof Error ? error.message : String(error)}`,
+                        `provider announce to router ${url} failed: ${announceFailureMessage(error)}`,
                         { cause: error }
                     );
                     for (const engine of this.#engines.values()) {
@@ -3603,7 +3633,8 @@ export class PubsubVoter implements VoteClient {
         this.#unregisterResponder();
         await this.stop();
         // Close the persistent caches last (Node: the sqlite handles) — engines are already
-        // terminal, so nothing can race a write. `stop()` deliberately leaves them open: a
+        // terminal and each `leave()` waited for its snapshot writes in flight, so nothing can
+        // race a write. `stop()` deliberately leaves them open: a
         // stopped voter is reusable and its caches stay warm.
         await this.#storage.destroy();
     }

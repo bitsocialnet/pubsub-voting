@@ -2,15 +2,33 @@ import localForage from "localforage";
 import { makeMemoryStorage } from "./memory.js";
 import type { LruStorage, SnapshotStorage, StorageOptions, VoteStorage } from "./types.js";
 
+/** Which database of each round-robin LRU is active, keyed by cache: one small database for all. */
+const LRU_ROLES_DATABASE = "pubsub-voting-lru-roles";
+
+/** Keep the write lock until every transaction settles, even if a sibling fails first. */
+async function finishWrites(writes: Promise<unknown>[]): Promise<void> {
+    const failure = (await Promise.allSettled(writes)).find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
+}
+
+function openHalves(name: string) {
+    const first = localForage.createInstance({ name });
+    const second = localForage.createInstance({ name: name + "2" });
+    const roles = localForage.createInstance({ name: LRU_ROLES_DATABASE });
+    return { first, second, roles };
+}
+
 /**
  * The browser backend, swapped in for storage/node.ts by the package.json `browser` field
  * remap (same mechanism pkc-js uses for its whole runtime tree, scoped here to one module).
  * It is a port of pkc-js's localforage-lru (runtime/browser/localforage-lru.ts): two
- * IndexedDB databases per named cache (`pubsub-voting-{cacheName}` and `…2`) with round-robin
+ * IndexedDB databases per named cache (`pubsub-voting-lru-v2-{cacheName}` and `…2`) with round-robin
  * eviction — writes fill the active database, and when it reaches `maxItems` the databases
  * swap roles and the new active one is cleared, so at most the oldest half of entries drops
  * at once. A read hit in the inactive database promotes the entry to the active one, which is
- * what makes the scheme approximate LRU rather than plain FIFO.
+ * what makes the scheme approximate LRU rather than plain FIFO. Unlike pkc-js, each swap also
+ * records which database is now active (in {@link LRU_ROLES_DATABASE}), because a reload cannot
+ * always infer it from the two sizes.
  *
  * `dataPath` is meaningless in the browser (pkc-js's browser `getDefaultDataPath()` is
  * likewise `undefined`): a string is ignored, `false` still selects the in-memory backend.
@@ -18,87 +36,113 @@ import type { LruStorage, SnapshotStorage, StorageOptions, VoteStorage } from ".
 class LocalForageLruStorage implements LruStorage {
     readonly #maxItems: number;
     readonly #name: string;
-    #initialized:
-        | Promise<{
-              active: () => LocalForage;
-              inactive: () => LocalForage;
-              swap: () => Promise<void>;
-              grow: () => Promise<void>;
-          }>
-        | undefined;
+    #initialized: ReturnType<typeof openHalves> | undefined;
+    #pending = Promise.resolve();
+    #batch: { entries: [string, unknown][]; done: Promise<void> } | undefined;
+    #reading: Promise<{ active: LocalForage; inactive: LocalForage }> | undefined;
 
     constructor(opts: { cacheName: string; maxItems: number }) {
-        this.#name = `pubsub-voting-${opts.cacheName}`;
+        // Older tabs can rotate or clear a half without taking the lock or updating
+        // its role. Only the two disposable caches change names. Snapshots stay shared.
+        this.#name = `pubsub-voting-lru-v2-${opts.cacheName}`;
         this.#maxItems = opts.maxItems;
     }
 
     #init() {
-        this.#initialized ??= (async () => {
-            const database1 = localForage.createInstance({ name: this.#name });
-            const database2 = localForage.createInstance({ name: `${this.#name}2` });
-            const [size1, size2] = await Promise.all([database1.length(), database2.length()]);
-            // The largest database is the active one, unless it is full (a full database is
-            // always the inactive, about-to-be-dropped half) — pkc-js's exact recovery rule.
-            let [active, inactive] =
-                (size1 >= size2 && size1 !== this.#maxItems) || size2 === this.#maxItems
-                    ? [database1, database2]
-                    : [database2, database1];
-            let activeSize = await active.length();
-            const swap = async () => {
-                activeSize = 0;
-                [active, inactive] = [inactive, active];
-                await active.clear();
-            };
-            return {
-                active: () => active,
-                inactive: () => inactive,
-                grow: async () => {
-                    activeSize += 1;
-                    if (activeSize >= this.#maxItems) {
-                        // removeItem/clear never decrement the counter, so it only ever
-                        // over-counts — reconcile at the threshold so a purge-heavy session
-                        // cannot swap (and clear) before the active half is actually full.
-                        activeSize = await active.length();
-                        if (activeSize >= this.#maxItems) await swap();
-                    }
-                },
-                swap
-            };
-        })();
-        return this.#initialized;
+        return (this.#initialized ??= openHalves(this.#name));
+    }
+
+    async #current() {
+        const { first, second, roles } = this.#init();
+        // Another tab can have rotated since our last operation. A writer reads the role,
+        // writes the value and, if full, commits the rotation under one origin-wide lock.
+        const secondActive = (await roles.getItem<boolean>(this.#name)) === true;
+        const [active, inactive] = secondActive ? [second, first] : [first, second];
+        return { active, inactive, first, roles };
+    }
+
+    /** Caller holds the write lock. Count committed keys, including other tabs' writes and purges. */
+    async #insert(entries: [string, unknown][]) {
+        const db = await this.#current();
+        let { active, inactive } = db;
+        for (let offset = 0; offset < entries.length; ) {
+            const size = await active.length();
+            // Stop at the next possible rotation. Replacing a key might leave spare room.
+            const end = Math.min(entries.length, offset + Math.max(1, this.#maxItems - size));
+            const writes = entries.slice(offset, end).map(([key, value]) => active.setItem(key, value ?? null));
+            await finishWrites(writes);
+            offset = end;
+            if (size + writes.length < this.#maxItems || (await active.length()) < this.#maxItems) continue;
+            // A tab can be closed between these commits. Record the new role only once
+            // the clear lands, or the oldest half may appear to be the newest on reload.
+            await inactive.clear();
+            [active, inactive] = [inactive, active];
+            await db.roles.setItem(this.#name, active !== db.first);
+        }
+    }
+
+    // Without Web Locks we can still serialize one instance's writes. A failed operation
+    // must reject its caller without blocking every subsequent cache write.
+    async #write<T>(operation: () => Promise<T>): Promise<T> {
+        this.#batch = undefined; // a remove, clear or promotion separates batches of inserts
+        if (globalThis.navigator?.locks) return navigator.locks.request(this.#name, operation);
+        const result = this.#pending.then(operation);
+        this.#pending = result.then(() => {}, () => {});
+        return result;
     }
 
     async getItem(key: string): Promise<unknown> {
-        const db = await this.#init();
-        const value = await db.active().getItem(key);
-        if (value !== null && value !== undefined) return value;
-        const older = await db.inactive().getItem(key);
-        if (older === null || older === undefined) return undefined;
-        await this.setItem(key, older); // promote: a hit in the older half re-enters the active one
-        return older;
+        // Parallel gate-cache reads share only the in-flight role lookup.
+        const db = await (this.#reading ??= this.#current().finally(() => (this.#reading = undefined)));
+        const value = await db.active.getItem(key);
+        if (value != null) return value;
+        if ((await db.inactive.getItem(key)) == null) return undefined;
+
+        // Keep ordinary reads parallel. A hit in the older half is a write: recheck
+        // inside the lock so promotion cannot undo a concurrent update or deletion.
+        return this.#write(async () => {
+            const current = await this.#current();
+            const updated = await current.active.getItem(key);
+            if (updated != null) return updated;
+            const older = await current.inactive.getItem(key);
+            if (older == null) return undefined;
+            await this.#insert([[key, older]]);
+            return older;
+        });
     }
 
-    async setItem(key: string, value: unknown): Promise<void> {
-        const db = await this.#init();
-        const existing = await db.active().getItem(key);
-        await db.active().setItem(key, value ?? null);
-        if (existing === null || existing === undefined) await db.grow();
+    setItem(key: string, value: unknown): Promise<void> {
+        // The gate cache writes a whole multicall result in one turn. Share a lock
+        // and a count across that burst instead of serializing an entire directory.
+        if (!this.#batch) {
+            const entries: [string, unknown][] = [];
+            queueMicrotask(() => {
+                if (this.#batch?.entries === entries) this.#batch = undefined;
+            });
+            this.#batch = { entries, done: this.#write(() => this.#insert(entries)) };
+        }
+        this.#batch.entries.push([key, value]);
+        return this.#batch.done;
     }
 
-    async removeItem(key: string): Promise<void> {
-        const db = await this.#init();
-        await Promise.all([db.active().removeItem(key), db.inactive().removeItem(key)]);
+    removeItem(key: string): Promise<void> {
+        return this.#write(async () => {
+            const { first, second } = this.#init();
+            await finishWrites([first.removeItem(key), second.removeItem(key)]);
+        });
     }
 
     async keys(): Promise<string[]> {
-        const db = await this.#init();
-        const [keys1, keys2] = await Promise.all([db.active().keys(), db.inactive().keys()]);
+        const { first, second } = this.#init();
+        const [keys1, keys2] = await Promise.all([first.keys(), second.keys()]);
         return [...new Set([...keys1, ...keys2])];
     }
 
-    async clear(): Promise<void> {
-        const db = await this.#init();
-        await Promise.all([db.active().clear(), db.inactive().clear()]);
+    clear(): Promise<void> {
+        return this.#write(async () => {
+            const { first, second } = this.#init();
+            await finishWrites([first.clear(), second.clear()]);
+        });
     }
 }
 

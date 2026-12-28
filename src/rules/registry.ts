@@ -42,9 +42,9 @@ import { constant } from "./constant.js";
  *      the chain read, so it carries no free wire-side ceiling for the lazy tally (see
  *      `RuleResult` in types.ts, ROADMAP.md "Deferred");
  *   2. the ERC-5192 fix does not transfer to fungibles: a balance can be neither soulbound nor
- *      LWW-keyed by token id. Closing it needs a hold-duration guard instead — require `min` at
- *      the pinned block AND at `pinned - expiryWindow`, which forces two wallets to have held
- *      the balance simultaneously. Tracked in issue #28.
+ *      LWW-keyed by token id. A hold-duration guard must account for repeated transfers.
+ *      Checking only the pinned block and one expiry window earlier can count the same
+ *      balance twice. Tracked in issue #28.
  *
  * Both exclusions are pinned by tests: the amplification each one permits in
  * `src/crdt/amplification.test.ts`, the absence from this map in `rules.test.ts`.

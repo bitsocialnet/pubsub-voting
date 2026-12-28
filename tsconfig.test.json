@@ -6,7 +6,9 @@
   // before it is a failing one, and nothing else in the repo would notice. Emits nothing.
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "noEmit": true
+    "noEmit": true,
+    // CI typechecks before building. Browser tests import the package as consumers do at runtime.
+    "paths": { "@bitsocial/pubsub-voting": ["./src/index.ts"] }
   },
   "include": ["src"],
   "exclude": []

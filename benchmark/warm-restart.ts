@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PubsubVoter } from "../dist/client/voter.js";
@@ -24,8 +24,8 @@ import { benchChains, benchCriteria, makeSigningContext, signRandomVoter } from 
  *      and shuts down cleanly (`stop()` flushes the debounced snapshot write).
  *   2. RESTART — a FRESH node + voter on the same `dataPath`, zero peers, zero providers.
  *      Timed: `update()` → tally showing all `N` (START→TALLY) and → every restored row
- *      `chainVerified` (START→VERIFIED, expected to ride the persisted gate-result cache —
- *      the `gateReads` column must be 0).
+ *      `chainVerified` (START→VERIFIED). The persisted gate cache saves all reads within
+ *      one head-cache minute. Crossing the boundary can require fresh chain reads.
  *
  * No WAN host needed (nothing remote to measure — the whole point is that no peer is online).
  * Usage: `node benchmark/warm-restart.js [N ...]` after `npm run build && npm run build:bench`;
@@ -134,15 +134,21 @@ async function main(): Promise<void> {
     for (const n of sweep) {
         if (!Number.isInteger(n) || n <= 0) throw new Error(`bad N: ${n}`);
         const dataPath = mkdtempSync(join(tmpdir(), "pubsub-voting-warm-restart-"));
-        process.stderr.write(`[warm-restart] N=${n}: seeding…\n`);
-        const { snapshotBytes } = await seedSession(dataPath, n);
-        process.stderr.write(`[warm-restart] N=${n}: restarting…\n`);
-        const result = await restartSession(dataPath, n);
-        process.stdout.write(
-            `WARM_RESTART n=${n} snapshotBytes=${snapshotBytes} ` +
-                `startToTallyMs=${result.tallyMs.toFixed(0)} startToVerifiedMs=${result.verifiedMs.toFixed(0)} ` +
-                `gateReads=${result.gateReads}\n`
-        );
+        try {
+            process.stderr.write(`[warm-restart] N=${n}: seeding…\n`);
+            const { snapshotBytes } = await seedSession(dataPath, n);
+            process.stderr.write(`[warm-restart] N=${n}: restarting…\n`);
+            const result = await restartSession(dataPath, n);
+            process.stdout.write(
+                `WARM_RESTART n=${n} snapshotBytes=${snapshotBytes} ` +
+                    `startToTallyMs=${result.tallyMs.toFixed(0)} startToVerifiedMs=${result.verifiedMs.toFixed(0)} ` +
+                    `gateReads=${result.gateReads}\n`
+            );
+        } finally {
+            // Both sessions have closed their sqlite handles (voter.destroy() / storage.destroy()
+            // are awaited) on the success path; on a throw the files are just unlinked under them.
+            rmSync(dataPath, { recursive: true, force: true });
+        }
     }
 }
 
