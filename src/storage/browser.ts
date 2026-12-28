@@ -5,6 +5,12 @@ import type { LruStorage, SnapshotStorage, StorageOptions, VoteStorage } from ".
 /** Which database of each round-robin LRU is active, keyed by cache: one small database for all. */
 const LRU_ROLES_DATABASE = "pubsub-voting-lru-roles";
 
+/** Keep the write lock until every transaction settles, even if a sibling fails first. */
+async function finishWrites(writes: Promise<unknown>[]): Promise<void> {
+    const failure = (await Promise.allSettled(writes)).find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
+}
+
 async function openHalves(name: string, maxItems: number) {
     const first = localForage.createInstance({ name });
     const second = localForage.createInstance({ name: name + "2" });
@@ -67,9 +73,7 @@ class LocalForageLruStorage implements LruStorage {
             // Stop at the next possible rotation. Replacing a key might leave spare room.
             const end = Math.min(entries.length, offset + Math.max(1, this.#maxItems - size));
             const writes = entries.slice(offset, end).map(([key, value]) => active.setItem(key, value ?? null));
-            // Even if a write fails, keep the lock until its siblings have settled.
-            const failure = (await Promise.allSettled(writes)).find((r) => r.status === "rejected");
-            if (failure) throw failure.reason;
+            await finishWrites(writes);
             offset = end;
             if (size + writes.length < this.#maxItems || (await active.length()) < this.#maxItems) continue;
             // A tab can be closed between these commits. Record the new role only once
@@ -127,7 +131,7 @@ class LocalForageLruStorage implements LruStorage {
     removeItem(key: string): Promise<void> {
         return this.#write(async () => {
             const { first, second } = await this.#init();
-            await Promise.all([first.removeItem(key), second.removeItem(key)]);
+            await finishWrites([first.removeItem(key), second.removeItem(key)]);
         });
     }
 
@@ -140,7 +144,7 @@ class LocalForageLruStorage implements LruStorage {
     clear(): Promise<void> {
         return this.#write(async () => {
             const { first, second } = await this.#init();
-            await Promise.all([first.clear(), second.clear()]);
+            await finishWrites([first.clear(), second.clear()]);
         });
     }
 }

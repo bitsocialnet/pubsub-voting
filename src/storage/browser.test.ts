@@ -9,8 +9,8 @@ import { makeStorage } from "./browser.js";
  * IndexedDB does).
  */
 const databases = vi.hoisted(() => new Map<string, Map<string, unknown>>());
-/** Databases whose clear() never commits (the tab is closed before it lands). */
-const stalledClears = vi.hoisted(() => new Set<string>());
+/** Simulate independent transactions on the two databases. */
+const beforeDelete = vi.hoisted(() => new Map<string, () => Promise<void>>());
 vi.mock("localforage", () => ({
     default: {
         createInstance: ({ name }: { name: string }) => {
@@ -26,11 +26,12 @@ vi.mock("localforage", () => ({
                     return value;
                 },
                 removeItem: async (key: string) => {
+                    await beforeDelete.get(name)?.();
                     store.delete(key);
                 },
                 keys: async () => [...store.keys()],
                 clear: async () => {
-                    if (stalledClears.has(name)) return new Promise<void>(() => {});
+                    await beforeDelete.get(name)?.();
                     store.clear();
                 },
                 length: async () => store.size
@@ -45,12 +46,33 @@ beforeEach(() => {
     vi.stubGlobal("navigator", {});
 });
 afterEach(() => {
+    beforeDelete.clear();
     vi.unstubAllGlobals();
 });
 
 browserStorageTests();
 
 describe("mocked localforage failure and call tracking", () => {
+    it.each(["clear", "removeItem"])("keeps a failed %s ordered until both databases settle", async (operation) => {
+        const cacheName = "failed-" + operation;
+        const store = makeStorage({ dataPath: undefined }).openLru({ cacheName, maxItems: 5 });
+        await store.setItem("a", 1);
+        let resume!: () => void;
+        const delayed = new Promise<void>((resolve) => (resume = resolve));
+        beforeDelete.set("pubsub-voting-" + cacheName, () => delayed);
+        beforeDelete.set("pubsub-voting-" + cacheName + "2", async () => {
+            throw new Error("failed delete");
+        });
+        const deletion = operation === "clear" ? store.clear() : store.removeItem("a");
+        const failure = expect(deletion).rejects.toThrow("failed delete");
+        const replacement = store.setItem("a", 2);
+        // Let the rejection and any unblocked writes finish before the first database commits.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        resume();
+        await Promise.all([failure, replacement]);
+        expect(await store.getItem("a")).toBe(2);
+    });
+
     it("records the new active half only after its clear lands (an interrupted clear never wipes the newer half)", async () => {
         // The clear and the role record hit separate databases, which commit independently. A
         // record naming the new half while its clear never landed made the next load treat that
@@ -63,10 +85,10 @@ describe("mocked localforage failure and call tracking", () => {
         await first.setItem("a", 1);
         await first.setItem("b", 2); // rotates: {a, b} retired, the second half is active
         await first.setItem("c", 3);
-        stalledClears.add(`pubsub-voting-${cacheName}`);
+        beforeDelete.set(`pubsub-voting-${cacheName}`, () => new Promise<void>(() => {}));
         void first.setItem("d", 4); // fills {c, d} and rotates back, but the clear of {a, b} never lands
         await new Promise((resolve) => setTimeout(resolve, 0));
-        stalledClears.clear();
+        beforeDelete.clear();
 
         const second = reload(); // the tab is reopened
         await second.setItem("e", 5); // the active half is full: this rotates
