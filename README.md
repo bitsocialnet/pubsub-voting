@@ -114,6 +114,8 @@ await contest.update();                                   // join the topic, col
 // await contest.stop();                                  // leave the topic
 ```
 
+If an `update`, `publishingstatechange`, or ballot `error` listener throws synchronously, the contest reports the exception to its `error` listeners. Other listeners still run and verification continues. The contest isolates exceptions in its own `error` listeners to prevent recursive reporting.
+
 ### Will this wallet's vote count?
 
 Ask the contest before signing. `checkEligibility` runs the contest's **real gate rules** through
@@ -294,11 +296,25 @@ for (const contest of contests) await contest.update(); // a full host joins + s
 
 There is no separate seeder API: a node that joins a topic (via `update()` or `publish()`) automatically serves that contest's checkpoint root record over libp2p-fetch — the responder registers itself on the first joined topic and unregisters when the last is left. A seeder is just a client that joins everything.
 
+#### Seeder deployment
+
+Use a stable `dataPath` and a publicly reachable libp2p listener. Give the host's fetch service enough streams for concurrent joins and other traffic on the same connection. Bulk root pulls share a stream, but peers falling back to individual fetches can open many. [Bitsocial Seeder](https://github.com/bitsocialnet/bitsocial-seeder/blob/e8d57c57ee0288114312ecc5e94a453848d3d0c8/lib/votes/node.ts#L195) sets both limits with `VOTES_FETCH_MAX_STREAMS` (default 256). The equivalent host configuration is
+
+```ts
+import { fetch as fetchService } from "@libp2p/fetch";
+
+const services = {
+  fetch: fetchService({ maxInboundStreams: 256, maxOutboundStreams: 256 })
+};
+```
+
+A failed provider announcement reports the router and, when available, the network error code (for example, `ETIMEDOUT`) on the contest's `error` event. The original error is available as `cause`.
+
 ### Lifecycle (`stop` / `destroy`)
 
 If `stop()` interrupts a join during snapshot restore, the chain head read or the following cleanup of expired votes, the pending `update()` or `publish()` rejects with `AbortError`. An interruption by `destroy()` rejects with `VoterDestroyedError`. Handle that rejection when starting and stopping a contest concurrently. Other contests sharing the same chain read keep waiting for their result. A later join can request the head again, though the host may still share a pending request.
 
-`stop()` leaves every joined topic but keeps the voter **reusable** — each `Contest` can `update()` again and you can `createContest` afterward. `destroy()` is **terminal** (like pkc-js): it leaves every topic, unregisters the fetch responder, and marks the voter and its contests dead — any later `createContest`/`createContestVote`, or a pre-existing `Contest.update()`/`ContestVote.publish()`, throws `VoterDestroyedError` — including a `publish()` still waiting on its wallet signature when `destroy()` runs (a `stop()` landing in that window fails the publish too, since the topic it would broadcast on was left). Construct a new `PubsubVoter` to participate again. (There is no store to dispose — republishing is the client's concern.)
+`stop()` leaves every joined topic but keeps the voter **reusable** — each `Contest` can `update()` again and you can `createContest` afterward. `destroy()` is **terminal** (like pkc-js): it leaves every topic, unregisters the fetch responder, and marks the voter and its contests dead — any later `createContest`/`createContestVote`, or a pre-existing `Contest.update()`/`ContestVote.publish()`, throws `VoterDestroyedError` — including a `publish()` still waiting on its wallet signature when `destroy()` runs (a `stop()` landing in that window fails the publish too, since the topic it would broadcast on was left). Await `destroy()` to let pending checkpoint writes finish before the voter closes its stores. Construct a new `PubsubVoter` to participate again.
 
 ```ts
 const voter = new PubsubVoter({ helia, chains });
