@@ -322,6 +322,8 @@ const voter = new PubsubVoter({ helia, chains });
 await voter.destroy();   // terminal: leave all topics, unregister the responder, forbid reuse
 ```
 
+In browsers with Web Locks, tabs coordinate rotations of the gate and name caches in IndexedDB. Without Web Locks, each storage instance serializes its own writes. Separate tabs can then evict each other's cached reads early.
+
 ### Pure helpers (no node, no network)
 
 ```ts
@@ -435,6 +437,15 @@ src/
   tally/         deterministic aggregation over pre-validated bundles [implemented]
   storage/       persistent-cache backends: better-sqlite3 (Node) / IndexedDB (browser-field remap) / in-memory [implemented]
   index.ts       public entry: re-exports + facade + design types
+```
+
+## Testing
+
+Use Node 22 and the npm version pinned in `package.json`. Run `npm ci`, then `npm test` for the unit suite and `npm run test:integration` for real libp2p nodes on loopback. The Chromium suite builds the package, checks the browser remaps, and exercises IndexedDB and a signed vote through restart.
+
+```sh
+npx playwright install --only-shell chromium
+npm run test:browser
 ```
 
 ## License

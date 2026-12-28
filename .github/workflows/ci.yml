@@ -11,6 +11,9 @@ on:
         "tsconfig.examples.json",
         "vitest.config.ts",
         "vitest.integration.config.ts",
+        "vitest.browser.config.ts",
+        "test/browser-bundle.test.mjs",
+        "tsconfig.test.json",
         ".github/**",
       ]
   pull_request:
@@ -24,6 +27,9 @@ on:
         "tsconfig.examples.json",
         "vitest.config.ts",
         "vitest.integration.config.ts",
+        "vitest.browser.config.ts",
+        "test/browser-bundle.test.mjs",
+        "tsconfig.test.json",
         ".github/**",
       ]
 
@@ -53,3 +59,5 @@ jobs:
       # Two-node gossipsub integration test (real libp2p + Helia on loopback),
       # excluded from the unit suite. Runs here so releases gate on it too.
       - run: npm run test:integration
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run test:browser
