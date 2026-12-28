@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.8.4](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.3...v0.8.4) (2026-12-28)
+
+### Bug Fixes
+
+* **client:** drain late snapshot work and isolate vote listeners and router errors ([5927dfe](https://github.com/bitsocialnet/pubsub-voting/commit/5927dfe596b65d6e6b419e75bb5f4c23c4209d56))
+* **client:** leave() waits for every snapshot write the timer started [skip github-alerts] ([4216546](https://github.com/bitsocialnet/pubsub-voting/commit/4216546535e3306e27c835a8fcfa96497b47014e))
+* **client:** leave() waits for the in-flight snapshot write [skip github-alerts] ([da7ab8d](https://github.com/bitsocialnet/pubsub-voting/commit/da7ab8da390808fb9a5d859da49bf6cd789bfa6a))
+* **storage:** coordinate browser cache rotations and verify the browser build ([53c7b34](https://github.com/bitsocialnet/pubsub-voting/commit/53c7b34b153bb570a7eb3d5debe104b767c08d9c))
+* **storage:** isolate browser caches from older tabs while keeping checkpoints ([5e79c0e](https://github.com/bitsocialnet/pubsub-voting/commit/5e79c0e829e4e8833c03b70c4c5aeb8505a99521))
+* **storage:** record the browser LRU role only after its clear lands [skip github-alerts] ([d68ac8a](https://github.com/bitsocialnet/pubsub-voting/commit/d68ac8adf6acf9b115396e0e30a2de3d0d8b5611))
+* **storage:** record which browser LRU half is active across reloads [skip github-alerts] ([811618b](https://github.com/bitsocialnet/pubsub-voting/commit/811618bbb3175482ce15c1cf1e22c8be9607e974))
+* **storage:** rotate the browser LRU once when concurrent writes fill it [skip github-alerts] ([2ae048d](https://github.com/bitsocialnet/pubsub-voting/commit/2ae048d1b10a8534bf762bce0ef7d650aa4f3a56))
+* **storage:** wait for both cache deletes before releasing the write lock ([50fe995](https://github.com/bitsocialnet/pubsub-voting/commit/50fe9951f0f76321ffd52888f2fba2c89a5ac70b))
+* **transport:** cache a forward-gate accept only after its admit lands [skip github-alerts] ([dc9ab17](https://github.com/bitsocialnet/pubsub-voting/commit/dc9ab178f038ad6c0971ba752982ffa65c6b5093))
+
+### Dependencies
+
+* **deps:** patch the release lockfile and Vitest browser dependencies ([a6bc628](https://github.com/bitsocialnet/pubsub-voting/commit/a6bc628b0796131bed773b3f2dcf38d464efb8c6))
+
 ## [0.8.3](https://github.com/bitsocialnet/pubsub-voting/compare/v0.8.2...v0.8.3) (2026-12-22)
 
 ### Bug Fixes
