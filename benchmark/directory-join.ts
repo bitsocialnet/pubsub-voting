@@ -366,7 +366,7 @@ async function main(): Promise<void> {
             `  discovery:   router-lookups=${r.router.lookups} (first ${s(r.router.firstDurMs)}) ` +
             `connect=${s(r.connectMs)} identify=${s(r.identifyMs)} seeder-conns=${r.seederConnections}\n` +
             `  cold-start:  fetch=${s(r.fetch.totalMs)} (${r.fetch.count}x) ` +
-            `bitswap=${s(r.blockGets.totalMs)} (${r.blockGets.networkCount} net/${r.blockGets.count} gets, ${(r.blockGets.bytes / 1024).toFixed(0)} KiB) ` +
+            `blocks=${s(r.blockGets.totalMs)} (${r.blockGets.networkCount} net/${r.blockGets.count} gets, ${(r.blockGets.bytes / 1024).toFixed(0)} KiB) ` +
             `verify+merge=${s(r.verifyMergeMs)}\n` +
             `  gate rpc:    ${r.gateRpc.requests} round trips @${r.gateRpc.latencyMs}ms — ${formatRpcByOp(r.gateRpc)}\n` +
             `  converge:    ${r.readyCount}/${r.m} ready` +

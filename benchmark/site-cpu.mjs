@@ -59,10 +59,10 @@ if (!ROOT || !fs.existsSync(path.join(ROOT, "package.json"))) {
     );
     process.exit(1);
 }
-// Playwright lives in the pkc-js checkout (same pattern as coldstart-bench.mjs); fall back
-// to a local install if there is one.
-const PLAYWRIGHT_FROM = process.env.PLAYWRIGHT_FROM || "/home/user2/Nextcloud/projects/plebbit/pkc-js";
-const require = createRequire(path.join(PLAYWRIGHT_FROM, "package.json"));
+// Use the pinned Playwright by default. Allow an external checkout for comparison.
+const require = createRequire(
+    process.env.PLAYWRIGHT_FROM ? path.resolve(process.env.PLAYWRIGHT_FROM, "package.json") : import.meta.url
+);
 const { chromium } = require("playwright");
 
 const LABEL = process.env.LABEL || "run";
@@ -208,12 +208,12 @@ async function round(n) {
     // A fresh profile per round is what makes this cold: pubsub-voting persists checkpoints
     // in IndexedDB and would otherwise restore the tally instead of pulling it.
     const userDataDir = fs.mkdtempSync(path.join(process.env.PROFILE_BASE || "/tmp", `cpubench-${LABEL}-${n}-`));
-    const CHROME_PATH = process.env.CHROME_PATH || "/home/user2/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome";
+    const CHROME_PATH = process.env.CHROME_PATH;
     let context;
     try {
         context = await chromium.launchPersistentContext(userDataDir, {
             headless: !process.env.HEADED,
-            executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined
+            executablePath: CHROME_PATH || undefined
         });
         return await measureRound(n, context, userDataDir);
     } finally {

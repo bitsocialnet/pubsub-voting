@@ -393,7 +393,9 @@ describe("Contest read view + tally", () => {
         await vi.waitFor(async () => expect((await contest.getTally()).ranking[0]?.chainVerified).toBe(true));
     });
 
-    it("serves a later session's gate check from the persisted store: zero chain reads on restart", async () => {
+    it.each([0, 1])("reuses a persisted head check only in its original minute (restart +%i min)", async (minutes) => {
+        const firstMinute = 1_800_000_000_000;
+        vi.useFakeTimers({ toFake: ["Date"], now: firstMinute });
         const { mkdtempSync } = await import("node:fs");
         const { tmpdir } = await import("node:os");
         const { join } = await import("node:path");
@@ -420,14 +422,14 @@ describe("Contest read view + tally", () => {
         expect(first.gateReads()).toBe(2); // the gate's ERC-5192 lock probe + the wallet's balanceOf
         await voterA.destroy();
 
-        // Session 2 (a restart): same wallet, same bucket, same criteria — the gate score is a
-        // pure function of pinned historical state, so it comes from the store, not the chain.
+        // A restart in the next minute needs fresh head reads even in the same voting bucket.
+        vi.setSystemTime(firstMinute + minutes * 60_000);
         const second = countingChains();
         const voterB = new PubsubVoter({ dataPath, helia: fakeHelia(), chains: second.chains });
         await (await voterB.createContestVote({ criteria: bizCriteria(), votes: VOTE, signer: fakeSigner() })).publish();
         const contestB = await voterB.createContest({ criteria: bizCriteria() });
         await vi.waitFor(async () => expect((await contestB.getTally()).ranking[0]?.chainVerified).toBe(true));
-        expect(second.gateReads()).toBe(0);
+        expect(second.gateReads()).toBe(minutes === 0 ? 0 : 2);
         await voterB.destroy();
     });
 
@@ -902,7 +904,11 @@ describe("checkpoint snapshot persistence (dataPath)", () => {
         return { chains: () => client as unknown as ChainClient, gateReads: () => gateReads };
     };
 
-    it("restores the persisted checkpoint at join: a seeder restart with no other peer online keeps the tally (issue #14)", async () => {
+    it("restores the persisted checkpoint at join: a seeder restart with no other peer online keeps the tally (issue #14)", async ({ onTestFinished }) => {
+        vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
+        onTestFinished(() => {
+            vi.useRealTimers();
+        });
         const dataPath = await tempDataPath();
         const signer = realSigner(); // the restore re-runs verifyOffline, so the signature must recover
 

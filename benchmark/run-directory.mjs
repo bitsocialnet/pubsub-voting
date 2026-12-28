@@ -219,7 +219,7 @@ async function measureOne(m, n, i) {
             console.log(
                 `[bench] M=${m} N=${n} rep ${r + 1}/${REPEATS}: conns=${parsed.seederConnections} converged=${parsed.readyCount}/${m} verified=${parsed.verifiedCount}/${m} ` +
                     `connect=${s(parsed.connectMs)} fetch=${s(parsed.fetch.totalMs)} (${parsed.fetch.count}x) ` +
-                    `bitswap=${s(parsed.blockGets.totalMs)} (${(parsed.blockGets.bytes / 1024).toFixed(0)}KiB) ` +
+                    `blocks=${s(parsed.blockGets.totalMs)} (${(parsed.blockGets.bytes / 1024).toFixed(0)}KiB) ` +
                     `verify+merge=${s(parsed.verifyMergeMs)}${rpcDetail} start→all=${s(parsed.allTalliesReadyMs)} start→all-verified=${s(parsed.allVerifiedMs)}`
             );
         }
@@ -255,13 +255,13 @@ async function measureOne(m, n, i) {
         routerMs: med((r) => r.router.firstDurMs),
         connectMs: med((r) => r.connectMs),
         identifyMs: med((r) => r.identifyMs),
-        // Per-contest op cost (Σ across the M concurrent ops, and the per-contest average):
+        // A single bulk fetch can serve many contests. Count fetches and all blockstore gets separately.
         fetchCount: med((r) => r.fetch.count),
         fetchMs: med((r) => r.fetch.totalMs),
-        fetchPerContestMs: med((r) => (r.fetch.count ? r.fetch.totalMs / r.fetch.count : null)),
-        bitswapMs: med((r) => r.blockGets.totalMs),
-        bitswapPerContestMs: med((r) => (r.blockGets.networkCount ? r.blockGets.totalMs / r.blockGets.networkCount : null)),
-        bitswapKiB: med((r) => r.blockGets.bytes / 1024),
+        fetchPerOpMs: med((r) => (r.fetch.count ? r.fetch.totalMs / r.fetch.count : null)),
+        blockMs: med((r) => r.blockGets.totalMs),
+        blockPerOpMs: med((r) => (r.blockGets.count ? r.blockGets.totalMs / r.blockGets.count : null)),
+        blockKiB: med((r) => r.blockGets.bytes / 1024),
         // Aggregate + wall-clock:
         verifyMergeMs: med((r) => r.verifyMergeMs),
         p50Ms: med((r) => pct(r.readyAtMs, 0.5)),
@@ -314,11 +314,11 @@ async function main() {
     const b = (m, nv) => n(m * nv, 6); // total bundles across the directory
 
     // Table 1 — per-operation latency. Amortized-once ops (router/connect/identify) are paid a single
-    // time across all M contests over the shared connection; fetch/bitswap are shown per-contest (the
-    // cost of one contest's op — they overlap, so they do NOT sum to the total); verify+merge and
+    // time across all M contests over the shared connection. Each fetch or blockstore get counts
+    // once, including local gets of blocks delivered inline by a bulk fetch. Verify+merge and
     // START→ALL-TALLIES are the aggregate + true wall-clock. `N` = voters = bundles per contest.
     console.log(`\nDirectory cold-load — per-operation latency — shared seeder on ${HOST} (dialed at ${DIAL_HOST}), median of ${REPEATS} (times → s)`);
-    console.log("M(contests)  N/ct  bundles   router   connect   identify   fetch/ct   bitswap/ct   verify+merge   START→ALL-TALLIES   START→ALL-VERIFIED");
+    console.log("M(contests)  N/ct  bundles   router   connect   identify   fetch/op   block/op     verify+merge   START→ALL-TALLIES   START→ALL-VERIFIED");
     for (const r of rows) {
         if (!r.ok) {
             console.log(`${String(r.m).padEnd(12) } ${n(r.n, 4)}  ${b(r.m, r.n)}   (no successful cold join${r.reason ? `: ${r.reason}` : ""})`);
@@ -326,7 +326,7 @@ async function main() {
         }
         console.log(
             `${String(r.m).padEnd(12)} ${n(r.n, 4)}  ${b(r.m, r.n)}   ${s(r.routerMs)}   ${s(r.connectMs)}   ${s(r.identifyMs)}     ` +
-                `${s(r.fetchPerContestMs)}     ${s(r.bitswapPerContestMs)}      ${s(r.verifyMergeMs)}          ${s(r.allTalliesReadyMs)}              ${s(r.allVerifiedMs)}`
+                `${s(r.fetchPerOpMs)}     ${s(r.blockPerOpMs)}      ${s(r.verifyMergeMs)}          ${s(r.allTalliesReadyMs)}              ${s(r.allVerifiedMs)}`
         );
     }
     for (const r of rows) {
@@ -343,13 +343,13 @@ async function main() {
     // (not wall-clock); p50/p90 are the convergence curve — when the median / 90th-percentile contest
     // tally became ready — so a directory that fills in progressively is visible.
     console.log(`\nDirectory cold-load — parallelism + convergence — median of ${REPEATS}`);
-    console.log("M(contests)  N/ct  bundles   conns  converged  verified  fetches  Σfetch   Σbitswap  KiB     conv-p50  conv-p90  START→ALL");
+    console.log("M(contests)  N/ct  bundles   conns  converged  verified  fetches  Σfetch   Σblock    KiB     conv-p50  conv-p90  START→ALL");
     for (const r of rows) {
         if (!r.ok) continue;
         console.log(
             `${String(r.m).padEnd(12)} ${n(r.n, 4)}  ${b(r.m, r.n)}   ${n(r.seederConnections, 4)}  ${n(r.convergedCount, 3)}/${String(r.m).padEnd(3)}  ` +
                 `${n(r.verifiedCount, 3)}/${String(r.m).padEnd(3)} ` +
-                `${n(r.fetchCount, 5)}   ${s(r.fetchMs)}  ${s(r.bitswapMs)}  ${n(r.bitswapKiB, 5)}   ${s(r.p50Ms)}    ${s(r.p90Ms)}    ${s(r.allTalliesReadyMs)}`
+                `${n(r.fetchCount, 5)}   ${s(r.fetchMs)}  ${s(r.blockMs)}  ${n(r.blockKiB, 5)}   ${s(r.p50Ms)}    ${s(r.p90Ms)}    ${s(r.allTalliesReadyMs)}`
         );
     }
 

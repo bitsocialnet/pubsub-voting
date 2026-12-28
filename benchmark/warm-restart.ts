@@ -24,8 +24,8 @@ import { benchChains, benchCriteria, makeSigningContext, signRandomVoter } from 
  *      and shuts down cleanly (`stop()` flushes the debounced snapshot write).
  *   2. RESTART — a FRESH node + voter on the same `dataPath`, zero peers, zero providers.
  *      Timed: `update()` → tally showing all `N` (START→TALLY) and → every restored row
- *      `chainVerified` (START→VERIFIED, expected to ride the persisted gate-result cache —
- *      the `gateReads` column must be 0).
+ *      `chainVerified` (START→VERIFIED). The persisted gate cache saves all reads within
+ *      one head-cache minute. Crossing the boundary can require fresh chain reads.
  *
  * No WAN host needed (nothing remote to measure — the whole point is that no peer is online).
  * Usage: `node benchmark/warm-restart.js [N ...]` after `npm run build && npm run build:bench`;

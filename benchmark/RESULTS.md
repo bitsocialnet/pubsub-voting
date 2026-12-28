@@ -165,6 +165,22 @@ runs sit well below the table's `connect`/`fetch` (the seeder host had been rest
 and held 8 connections) — the link window, not the change. The table above is left at the 2026-08-09
 numbers.*
 
+**2026-12-28 release check.** Five direct WAN joins per row and build, with a 1 s mock
+router and 270 ms mock gateway. The seeder ran in a CPU-limited test process. All joins
+verified, with zero HTTP or RPC errors. Times are medians in seconds.
+
+| Voters | 0.8.3 tally | Candidate tally | 0.8.3 verified | Candidate verified |
+|---:|---:|---:|---:|---:|
+| 1 | 2.62 | 2.63 | 3.38 | 3.39 |
+| 5 | 2.65 | 2.66 | 3.36 | 3.38 |
+| 10 | 2.66 | 2.65 | 3.37 | 3.36 |
+| 100 | 3.04 | 3.18 | 3.81 | 3.95 |
+| 1000 | 4.33 | 4.33 | 5.57 | 5.56 |
+
+At 100 voters, median connect and fetch together increased by 152 ms while verify+merge
+fell by 13 ms. At 1,000 voters negotiation took 0.35 s on each build, and the remaining
+fetch took 0.61 s on each. There was no change in median RPC counts.
+
 *†The `N=10000` row (median of 3, one rep timed out on WAN jitter) is a separate single-contest run from
 the **previous baseline** (2026-07-08: instant fake chain, inline verification — before the mock ETH
 gateway and background chain verification existed, hence no gate-RPC/VERIFIED values) — a realistic
@@ -299,9 +315,10 @@ host muxer/libp2p upgrade and is tracked as deferred pkc-js work (DESIGN.md, "De
 **What this measures:** the issue-#14 incident path — a seeder holding `N` verified votes restarts
 while **no other peer is online** (zero subscribers, zero providers), and recovers its tally from
 the checkpoint snapshot persisted under `dataPath`. All-local (there is nothing remote to measure);
-the restart session's chain client counts gate reads (`readContract`), which must be 0 — the
-background re-verification of the restored bundles is served entirely by the persisted gate-result
-store.
+the restart session counts `readContract` calls. Cached head reads expire at the next wall-clock
+minute. In a 2026-12-28 controlled restart with 1,000 voters, both 0.8.3 and the candidate restored
+the full tally. They needed zero gate reads within the same minute and 1,001 after crossing the
+boundary (the contract declaration and 1,000 balances).
 
 Run it yourself: `npm run bench:warm-restart` (see [warm-restart.ts](./warm-restart.ts)).
 
@@ -347,7 +364,23 @@ Run it: `BENCH_HOST=<ssh-host> npm run bench:directory-load` (sweeps `BENCH_MS` 
 voters/contest — either can be a comma list). The joiner takes `BENCH_JOIN_CONCURRENCY` (sliding-window
 batch size) and `BENCH_JOIN_TIMEOUT_MS`; the seeder takes `BENCH_SEED_CONCURRENCY`.
 
-## Per-operation latency (N=10 voters/contest, median of 5)
+## Directory after the router timing correction (2026-12-28)
+
+Ten voters per contest, five repeats per row. All 15 runs verified every contest without
+HTTP or RPC errors. Every lookup in the first router window waited for the simulated
+round trip. Each run used one connection and one bulk fetch for the entire directory.
+
+| Contests | Router | Connect | Identify | Bulk fetch | Verify+merge | All tallies | All verified |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.00s | 1.79s | 2.28s | 0.67s | 0.39s | 3.28s | 3.85s |
+| 10 | 1.01s | 1.67s | 2.09s | 0.56s | 0.77s | 3.06s | 3.97s |
+| 63 | 1.00s | 1.67s | 2.09s | 0.97s | 1.31s | **4.02s** | **4.96s** |
+
+The benchmark now reports `fetch/op` for one fetch and `block/op` for one blockstore get,
+including local reads of inline blocks. Neither duration scales directly with contest count.
+A deadline appears as `t/o` if it cuts off the median run.
+
+## Historical per-operation latency (N=10 voters/contest, median of 5)
 
 All `M` contests are joined at once (naive), over one shared connection. `router`/`connect`/`identify`
 are paid a single time across the whole directory; `fetch`/`bitswap` are shown **per contest** (the
@@ -375,7 +408,7 @@ pull"): ALL-TALLIES 3.26s / 2.56s / 3.66s (median of 3) — M=63 within-to-below
 reps spanned 4.3–12.0s); a back-to-back master control confirmed it was the link, not the change
 (master 6.70s vs sessions 6.07s median under identical conditions).*
 
-*Caveat, pending a re-measure: every directory run on this page predates the mock-router fix that
+*Historical comparison. The July directory tables and the real-chain table below predate the mock-router fix that
 makes all provider lookups arriving inside the first ~1 s window wait for it (`benchmark/router.ts`).
 Before it only the first of the `M` concurrent lookups paid the second and the others answered at
 once, so at M ≥ 2 the seeder was dialed at t≈0 — that is why `connect` reads 0.60s under a 1.00s
@@ -383,7 +416,7 @@ once, so at M ≥ 2 the seeder was dialed at t≈0 — that is why `connect` rea
 and in the real-chain directory table below) are understated by up to the router latency; the M=1
 rows and the single-contest tables (one lookup per join) are unaffected.*
 
-## Parallelism + convergence (N=10 voters/contest, median of 5)
+## Historical parallelism + convergence (N=10 voters/contest, median of 5)
 
 `Σfetch`/`Σbitswap` are the sum across the `M` concurrent ops (not wall-clock); `conv-p50`/`conv-p90`
 are the convergence curve — when the median / 90th-percentile board's tally became ready — so a
